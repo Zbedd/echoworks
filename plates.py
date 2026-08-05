@@ -44,12 +44,29 @@ class PlateLayout:
     plate_format: int
     insert_volume_nl: float
     vector_volume_nl: float
-    vector_well: str
+    #: Which hand-loaded well each backbone sits in, keyed by vector code. ``""`` is the
+    #: any-vector fallback and is what a scalar ``vector_well: X`` reads as.
+    #:
+    #: **It became a mapping when one plate stopped being one backbone.** A single well for
+    #: the whole order was harmless while every vector took the same AGGA/TTCC ends -- the
+    #: wrong backbone still assembled, and only the tag was wrong. LM1423 ends TATG/TAAT,
+    #: so its fragments cannot ligate into an AGGA/TTCC backbone at all: the reaction simply
+    #: fails, after the eBlocks are paid for. The worksheet is the only thing that says
+    #: which well to draw from, so it is the thing that has to know.
+    vector_wells: Mapping[str, str]
     destination_plate: str
     dedupe: bool
 
     @classmethod
     def from_mapping(cls, entry: Mapping[str, Any]) -> "PlateLayout":
+        """Read a layout, accepting ``vector_well`` as a scalar or a per-vector mapping.
+
+        The key keeps its name through the change rather than gaining a plural sibling.
+        Every lock written before this carries the scalar, and a run folder is re-read as
+        ``PlateLayout.from_mapping`` straight out of its own lock -- renaming would mean a
+        finished order could no longer be re-read from the record of what it ran, which is
+        the argument ``SlurmResources`` makes about ``window`` and ``begin``.
+        """
         required = ("plate_format", "insert_volume_nl", "vector_volume_nl", "vector_well",
                     "destination_plate", "dedupe")
         missing = sorted(set(required) - set(entry))
@@ -58,20 +75,56 @@ class PlateLayout:
         plate_format = int(entry["plate_format"])
         if plate_format not in FORMATS:
             raise ValueError(f"plate format {plate_format} is not one of {sorted(FORMATS)}")
+        well = entry["vector_well"]
+        wells = ({str(k): str(v) for k, v in well.items()} if isinstance(well, Mapping)
+                 else {"": str(well)})
+        if not wells:
+            raise ValueError("plate layout `vector_well` is empty; it needs at least one "
+                             "well, either a scalar or a mapping of vector code to well")
         return cls(plate_format=plate_format,
                    insert_volume_nl=float(entry["insert_volume_nl"]),
                    vector_volume_nl=float(entry["vector_volume_nl"]),
-                   vector_well=str(entry["vector_well"]),
+                   vector_wells=wells,
                    destination_plate=str(entry["destination_plate"]),
                    dedupe=bool(entry["dedupe"]))
 
     def to_params(self) -> Dict[str, Any]:
+        # Written back under the same key and in the shape it was read, so a lock fed in as
+        # a config gives the same run -- the test CLAUDE.md ## Configs sets for a lock.
+        well: Any = (self.vector_wells[""] if set(self.vector_wells) == {""}
+                     else dict(self.vector_wells))
         return {"plate_format": self.plate_format,
                 "insert_volume_nl": self.insert_volume_nl,
                 "vector_volume_nl": self.vector_volume_nl,
-                "vector_well": self.vector_well,
+                "vector_well": well,
                 "destination_plate": self.destination_plate,
                 "dedupe": self.dedupe}
+
+    def well_for(self, vector_code: str) -> str:
+        """The well this backbone is loaded into, or the fallback, or raise.
+
+        Raising rather than falling back to *some* well is the point: an unassigned vector
+        would otherwise draw from whichever well happened to be configured, and the
+        worksheet would look complete.
+        """
+        if vector_code in self.vector_wells:
+            return self.vector_wells[vector_code]
+        if "" in self.vector_wells:
+            return self.vector_wells[""]
+        raise ValueError(
+            f"plate layout assigns no well to vector {vector_code!r}; it names "
+            f"{sorted(k for k in self.vector_wells if k)}. Add it to `vector_well` in the "
+            f"plate block, or give a scalar well that serves every backbone.")
+
+    # There is deliberately no `vector_well` property beside `well_for`, and its absence is
+    # the point. A scalar accessor is only well-defined for a one-backbone plate, so every
+    # reader of one has to branch on how many there are -- and the reader that forgets gets
+    # the right answer on every order until the first two-backbone plate, which is the one
+    # where drawing from the wrong well is a reaction that does not happen at all. `well_for`
+    # takes the code because there is always a code in hand: the ECHO worksheet has the
+    # placement's construct, the cloning instructions iterate the vectors actually built.
+    # The config key stays `vector_well` (see `from_mapping`); it is only the accessor that
+    # has no singular form.
 
     @property
     def capacity(self) -> int:
@@ -226,9 +279,9 @@ def echo_transfers(placements: Sequence[Placement], built: Sequence, order_name:
                    stamp: str) -> List[Dict[str, Any]]:
     """ECHO worksheet rows: every fragment of a construct into that construct's one well.
 
-    The vector is transferred from a fixed well (``vector_well``) that the ECHO operator
-    loads by hand; it is not part of the synthesised plate, which is why it has a name
-    rather than a coordinate on it.
+    The vector is transferred from a hand-loaded well (``well_for``) rather than from the
+    synthesised plate, which is why it has a name rather than a coordinate on it -- and the
+    well is looked up per construct, because a plate may carry more than one backbone.
     """
     destinations_by_label = destinations(built)
     by_construct: Dict[str, List[Placement]] = {}
@@ -254,7 +307,10 @@ def echo_transfers(placements: Sequence[Placement], built: Sequence, order_name:
         rows.append({
             "Source Plate Name": source_plate_name(stamp, order_name, group[0].plate,
                                                    species, enzyme),
-            "Source Well": layout.vector_well,
+            # Per vector, never per plate: LM1423's TATG/TAAT fragments cannot ligate into
+            # an AGGA/TTCC backbone, so drawing the wrong well is a dead reaction rather
+            # than a wrong tag.
+            "Source Well": layout.well_for(item.vector.code),
             "Destination Plate Name": layout.destination_plate,
             "Destination Well": destinations_by_label[label],
             "Transfer Volume": layout.vector_volume_nl,
