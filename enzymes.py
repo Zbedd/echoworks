@@ -55,6 +55,23 @@ class Enzyme:
         """
         return (self.recognition, revcomp(self.recognition))
 
+    @property
+    def assembly(self) -> bool:
+        """Whether this enzyme cuts a fragment out of a vector, or only inside an ORF.
+
+        The distinction is carried by the adapters, not named separately, because an
+        enzyme with no adapters has no way to present a fragment to a backbone: it is one
+        we *embed* a recessed site for -- BsmBI just before the design terminus -- and cut
+        an eBlock with in isolation, never in a Golden Gate pot. So ``assembly`` is exactly
+        "has adapters", and the two facts cannot drift because they are one field.
+
+        Two things read it. ``Vector.resolve_enzyme`` refuses a non-assembly enzyme, so a
+        vector can never be cut with one; and ``reserved_sites`` collects every non-assembly
+        enzyme's site so ``recode`` and ``_padding`` avoid it everywhere except the one
+        window a construct deliberately encodes it in.
+        """
+        return bool(self.adapter5 and self.adapter3)
+
     def check(self) -> None:
         """Assert the adapters really present this enzyme, or raise.
 
@@ -62,7 +79,20 @@ class Enzyme:
         pasted from the wrong row: the resulting eBlock is synthesisable, orderable and
         uncuttable, and nothing downstream of the order looks at it again until the
         cloning fails weeks later.
+
+        An enzyme with **no adapters** is a deliberate, separate thing -- an internal-cut
+        enzyme (see ``assembly``) -- and there is nothing to assert about adapters it does
+        not carry, so the structural checks below are skipped for it. Its geometry is not
+        unchecked: ``order.crosscheck`` still verifies its ``spacer`` and ``overhang``
+        against REBASE, which is the half that decides where a cut lands. Half-declared
+        adapters (one present, one empty) are the real mistake and still raise.
         """
+        if not self.adapter5 and not self.adapter3:
+            return
+        if not (self.adapter5 and self.adapter3):
+            raise ValueError(
+                f"{self.name}: has one adapter and not the other. Either it is an assembly "
+                f"enzyme and needs both, or an internal-cut enzyme and needs neither.")
         five = self.adapter5.upper()
         three = self.adapter3.upper()
         site = self.recognition.upper()
@@ -101,11 +131,53 @@ ENZYMES: Dict[str, Enzyme] = {
         adapter5="atactacgctcttcg",
         adapter3="cgaagagcgtaatgc",
     ),
+    # An internal-cut enzyme, not an assembly one: no adapters, so it can never present a
+    # fragment to a vector (``Vector.resolve_enzyme`` refuses it). It exists in the table
+    # for two reasons. First, a construct may embed a recessed BsmBI site just before its
+    # design terminus so the finished eBlock can be trimmed to a `CGAT` overhang and a wild
+    # -type prodomain ligated on -- that site is spelled in ``order.internal_cut`` and its
+    # overhang geometry has to agree with what BsmBI actually leaves. Second, precisely
+    # because it is never an assembly enzyme, an incidental BsmBI site anywhere ELSE is
+    # pure liability, so ``reserved_sites`` lists it and ``recode``/``_padding`` avoid it
+    # everywhere but that one deliberate window. `spacer`/`overhang` are checked against
+    # REBASE by ``order.crosscheck`` like every other row -- BsmBI is CGTCTC(1/5), a 5'
+    # four-base overhang, the same geometry as BsaI on a different recognition site.
+    "BsmBI": Enzyme(
+        name="BsmBI",
+        recognition="CGTCTC",
+        spacer=1,
+        overhang=4,
+        adapter5="",
+        adapter3="",
+    ),
 }
 
 for _enzyme in ENZYMES.values():
     _enzyme.check()
 del _enzyme
+
+
+def reserved() -> Dict[str, Enzyme]:
+    """The internal-cut enzymes -- every table entry with no adapters.
+
+    "Reserved" is a role read straight off the table: an enzyme with no adapters is one we
+    only ever cut with in isolation, so leaving its site anywhere an order does not intend
+    is a latent extra cut. ``recode`` iterates these to avoid each globally while carving
+    out the one window a construct deliberately encodes it in. A new internal-cut enzyme
+    added to ``ENZYMES`` is covered without touching ``recode``.
+    """
+    return {name: enzyme for name, enzyme in ENZYMES.items() if not enzyme.assembly}
+
+
+def reserved_sites() -> tuple:
+    """Every reserved enzyme's recognition site, both strands.
+
+    What ``_padding`` keeps out of the filler it draws. Padding is cut away during
+    assembly, so a reserved site there never reaches the plasmid -- but it is present in
+    the intact eBlock, which is exactly what a BsmBI pre-trim digests, so it must be
+    screened out anyway.
+    """
+    return tuple(site for enzyme in reserved().values() for site in enzyme.sites)
 
 
 def get(name: str) -> Enzyme:
