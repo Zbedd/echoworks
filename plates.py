@@ -20,17 +20,18 @@ that share a boundary share the fragment between it and their next one and there
 reason to buy it twice. Destination wells are never shared. Getting those the same way
 round is what keeps "paid for once" from becoming "assembled once".
 
-The insert volume is split across a construct's fragments rather than repeated per
-fragment. Repeating it is the easy mistake and it is invisible on the ECHO worksheet: a
-four-fragment construct would receive four times the intended DNA in a fixed-volume
-reaction, diluting the vector below where it ligates.
+**How much of each thing moves is not decided here.** This module says where things sit
+and which well feeds which reaction; ``order.echo`` says how many nanolitres. ``picklist``
+is the one place the two meet.
 """
 
 from __future__ import annotations
 
 import string
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .echo import EchoPolicy, check_mix_is_coherent, master_mix_wells
 
 #: Rows and columns per format. Row-major fill (A1, A2, ... A12, B1) matches what the
 #: lab's script produces, so a plate laid out here can be read by someone used to those.
@@ -42,89 +43,57 @@ class PlateLayout:
     """How an order is laid out and transferred. Every number a person would argue about."""
 
     plate_format: int
-    insert_volume_nl: float
-    vector_volume_nl: float
-    #: Which hand-loaded well each backbone sits in, keyed by vector code. ``""`` is the
-    #: any-vector fallback and is what a scalar ``vector_well: X`` reads as.
-    #:
-    #: **It became a mapping when one plate stopped being one backbone.** A single well for
-    #: the whole order was harmless while every vector took the same AGGA/TTCC ends -- the
-    #: wrong backbone still assembled, and only the tag was wrong. LM1423 ends TATG/TAAT,
-    #: so its fragments cannot ligate into an AGGA/TTCC backbone at all: the reaction simply
-    #: fails, after the eBlocks are paid for. The worksheet is the only thing that says
-    #: which well to draw from, so it is the thing that has to know.
-    vector_wells: Mapping[str, str]
     destination_plate: str
     dedupe: bool
 
+    # `insert_volume_nl`, `vector_volume_nl` and `vector_well` USED TO LIVE HERE and are
+    # deliberately gone rather than corrected.
+    #
+    # The first two fixed a total insert volume and divided it by the fragment count, which
+    # doses by volume where a ligation cares about ends and produces transfers no ECHO can
+    # dispense (950/3 = 316.67 nL). `order.echo.EchoPolicy` doses each fragment to a fmol
+    # target and snaps it to a droplet.
+    #
+    # `vector_well` modelled a physical well as an ATTRIBUTE OF A VECTOR, and an attribute
+    # may repeat: the r09 plate named well `X` for both LM0627 (C-terminal SNAC-His) and
+    # LM1371 (N-terminal His). Two plasmids cannot share a well, both take AGGA/TTCC ends
+    # so the wrong one still assembles, and the only symptom is a His tag on the wrong
+    # terminus of half the plate. It is gone because the vector is IN THE MASTER MIX -- it
+    # was never transferred from a well of its own on the bench -- and mix wells are now
+    # derived from the set of backbones in hand by `echo.master_mix_wells`, so there is no
+    # name to type twice. See that module.
+
     @classmethod
     def from_mapping(cls, entry: Mapping[str, Any]) -> "PlateLayout":
-        """Read a layout, accepting ``vector_well`` as a scalar or a per-vector mapping.
+        """Read a layout, ignoring the three retired keys rather than refusing them.
 
-        The key keeps its name through the change rather than gaining a plural sibling.
-        Every lock written before this carries the scalar, and a run folder is re-read as
-        ``PlateLayout.from_mapping`` straight out of its own lock -- renaming would mean a
-        finished order could no longer be re-read from the record of what it ran, which is
-        the argument ``SlurmResources`` makes about ``window`` and ``begin``.
+        Every order folder is re-read as ``PlateLayout.from_mapping`` straight out of its
+        own lock, and every lock written before this carries ``insert_volume_nl``,
+        ``vector_volume_nl`` and ``vector_well``. Refusing them would mean a placed order
+        could no longer be re-read from the record of what it bought -- the argument
+        ``SlurmResources`` makes about ``window`` and ``begin``, and the reason this change
+        needs no migration. They are dropped from ``to_params``, so they never reach a new
+        lock.
         """
-        required = ("plate_format", "insert_volume_nl", "vector_volume_nl", "vector_well",
-                    "destination_plate", "dedupe")
+        required = ("plate_format", "destination_plate", "dedupe")
         missing = sorted(set(required) - set(entry))
         if missing:
             raise ValueError(f"plate layout is missing {missing}")
         plate_format = int(entry["plate_format"])
         if plate_format not in FORMATS:
             raise ValueError(f"plate format {plate_format} is not one of {sorted(FORMATS)}")
-        well = entry["vector_well"]
-        wells = ({str(k): str(v) for k, v in well.items()} if isinstance(well, Mapping)
-                 else {"": str(well)})
-        if not wells:
-            raise ValueError("plate layout `vector_well` is empty; it needs at least one "
-                             "well, either a scalar or a mapping of vector code to well")
         return cls(plate_format=plate_format,
-                   insert_volume_nl=float(entry["insert_volume_nl"]),
-                   vector_volume_nl=float(entry["vector_volume_nl"]),
-                   vector_wells=wells,
                    destination_plate=str(entry["destination_plate"]),
                    dedupe=bool(entry["dedupe"]))
 
     def to_params(self) -> Dict[str, Any]:
-        # Written back under the same key and in the shape it was read, so a lock fed in as
-        # a config gives the same run -- the test CLAUDE.md ## Configs sets for a lock.
-        well: Any = (self.vector_wells[""] if set(self.vector_wells) == {""}
-                     else dict(self.vector_wells))
+        # Written back in the shape it was read, so a lock fed in as a config gives the
+        # same run -- the test CLAUDE.md ## Configs sets for a lock. The three retired keys
+        # are accepted by `from_mapping` and absent here, which is what stops them reaching
+        # a new lock while old locks stay readable.
         return {"plate_format": self.plate_format,
-                "insert_volume_nl": self.insert_volume_nl,
-                "vector_volume_nl": self.vector_volume_nl,
-                "vector_well": well,
                 "destination_plate": self.destination_plate,
                 "dedupe": self.dedupe}
-
-    def well_for(self, vector_code: str) -> str:
-        """The well this backbone is loaded into, or the fallback, or raise.
-
-        Raising rather than falling back to *some* well is the point: an unassigned vector
-        would otherwise draw from whichever well happened to be configured, and the
-        worksheet would look complete.
-        """
-        if vector_code in self.vector_wells:
-            return self.vector_wells[vector_code]
-        if "" in self.vector_wells:
-            return self.vector_wells[""]
-        raise ValueError(
-            f"plate layout assigns no well to vector {vector_code!r}; it names "
-            f"{sorted(k for k in self.vector_wells if k)}. Add it to `vector_well` in the "
-            f"plate block, or give a scalar well that serves every backbone.")
-
-    # There is deliberately no `vector_well` property beside `well_for`, and its absence is
-    # the point. A scalar accessor is only well-defined for a one-backbone plate, so every
-    # reader of one has to branch on how many there are -- and the reader that forgets gets
-    # the right answer on every order until the first two-backbone plate, which is the one
-    # where drawing from the wrong well is a reaction that does not happen at all. `well_for`
-    # takes the code because there is always a code in hand: the ECHO worksheet has the
-    # placement's construct, the cloning instructions iterate the vectors actually built.
-    # The config key stays `vector_well` (see `from_mapping`); it is only the accessor that
-    # has no singular form.
 
     @property
     def capacity(self) -> int:
@@ -274,48 +243,185 @@ def destinations(built: Sequence) -> Dict[str, str]:
     return dict(zip(labels, names))
 
 
-def echo_transfers(placements: Sequence[Placement], built: Sequence, order_name: str,
-                   species: str, enzyme: str, layout: PlateLayout,
-                   stamp: str) -> List[Dict[str, Any]]:
-    """ECHO worksheet rows: every fragment of a construct into that construct's one well.
+#: The picklist's five columns. Imported by everything that reads or writes one: a picklist
+#: read by position is a well-formed worksheet for the wrong molecules, which is the
+#: argument ``order.sequences`` makes about somebody else's sheet and does not weaken when
+#: the file is ours.
+SOURCE_PLATE = "Source Plate Name"
+SOURCE_WELL = "Source Well"
+DESTINATION_PLATE = "Destination Plate Name"
+DESTINATION_WELL = "Destination Well"
+TRANSFER_VOLUME = "Transfer Volume"
+PICKLIST_COLUMNS = (SOURCE_PLATE, SOURCE_WELL, DESTINATION_PLATE, DESTINATION_WELL,
+                    TRANSFER_VOLUME)
 
-    The vector is transferred from a hand-loaded well (``well_for``) rather than from the
-    synthesised plate, which is why it has a name rather than a coordinate on it -- and the
-    well is looked up per construct, because a plate may carry more than one backbone.
+
+def picklist(placements: Sequence[Placement], destinations_by_label: Mapping[str, str],
+             vector_by_label: Mapping[str, str], policy: EchoPolicy, *,
+             destination_plate: str, source_names: Mapping[int, str],
+             concentrations: Optional[Mapping[str, float]] = None,
+             ) -> List[Dict[str, Any]]:
+    """The whole picklist, eBlock rows then master-mix rows. See ``picklist_parts``."""
+    inserts, mix = picklist_parts(placements, destinations_by_label, vector_by_label,
+                                  policy, destination_plate=destination_plate,
+                                  source_names=source_names,
+                                  concentrations=concentrations)
+    return inserts + mix
+
+
+def picklist_parts(placements: Sequence[Placement],
+                   destinations_by_label: Mapping[str, str],
+                   vector_by_label: Mapping[str, str], policy: EchoPolicy, *,
+                   destination_plate: str, source_names: Mapping[int, str],
+                   concentrations: Optional[Mapping[str, float]] = None,
+                   ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """**The** ECHO picklist: every eBlock transfer, then every master-mix transfer.
+
+    One function, because there is one file, and both ``write_order`` and ``relayout.emit``
+    go through it. Its arguments are the *table's* vocabulary -- placements and two
+    mappings -- rather than ``built``, because a relayout holds a DataFrame and no construct
+    objects; ``echo_transfers`` and ``master_mix_transfers`` adapt from ``built``.
+
+    **One picklist, not two, though the lab's protocol reads like two.** It numbers two
+    transfer steps and centrifuges "ECHO plates (MM and eBlocks)", but the mix sits in row P
+    of the same synthesised plate and the lab's own run listed all 288 transfers in one
+    file. A second file would have the bench load a plate that does not exist.
+
+    ``source_names`` maps a plate number to the name the picklist calls it, and is a
+    parameter because the vendor renames plates: an order proposes
+    ``<stamp>_<order>.<plate>_<species>_<enzyme>``, the shared sheet assigns its own label,
+    and only the caller knows which it holds.
+
+    ``concentrations`` maps a source well to its measured ng/uL, falling back to
+    ``policy.eblock_stock_ng_ul``. No caller passes it yet -- an eBlock resuspended to half
+    the assumed stock is dosed at half the molecules with nothing saying so, and wiring in
+    per-tube quantification is ``docs/TODO.md`` 11d.
     """
-    destinations_by_label = destinations(built)
+    measured = dict(concentrations or {})
     by_construct: Dict[str, List[Placement]] = {}
     for placement in placements:
         by_construct.setdefault(placement.construct, []).append(placement)
 
     rows: List[Dict[str, Any]] = []
-    for item in built:
-        label = item.construct.label
+    insert_nl: Dict[str, float] = {}
+    for label in destinations_by_label:
+        for placement in by_construct.get(label, []):
+            ng_per_ul = measured.get(placement.well, policy.eblock_stock_ng_ul)
+            volume = policy.insert_nl(len(placement.sequence), ng_per_ul)
+            insert_nl[label] = insert_nl.get(label, 0.0) + volume
+            rows.append({
+                SOURCE_PLATE: source_names[placement.plate],
+                SOURCE_WELL: placement.well,
+                DESTINATION_PLATE: destination_plate,
+                DESTINATION_WELL: destinations_by_label[label],
+                TRANSFER_VOLUME: volume,
+            })
+
+    served = {label: code for label, code in vector_by_label.items() if label in insert_nl}
+    # Over the whole plate, before any mix row exists: `mm_nl` is handed one scalar and
+    # cannot see that its neighbours draw a different volume from the same well.
+    check_mix_is_coherent(served, insert_nl)
+    mix = _master_mix_rows(served, by_construct, destinations_by_label, insert_nl,
+                           policy, destination_plate=destination_plate,
+                           source_names=source_names,
+                           taken=[p.well for p in placements])
+    return rows, mix
+
+
+def _master_mix_rows(vector_by_label: Mapping[str, str],
+                     by_construct: Mapping[str, Sequence[Placement]],
+                     destinations_by_label: Mapping[str, str],
+                     insert_nl: Mapping[str, float], policy: EchoPolicy, *,
+                     destination_plate: str, source_names: Mapping[int, str],
+                     taken: Sequence[str]) -> List[Dict[str, Any]]:
+    """One master-mix transfer per construct, from the mix carrying its own backbone.
+
+    **The mix shares the eBlock plate**, in row P, so a construct draws it from the plate
+    its own fragments sit on.
+
+    A multi-plate order is refused rather than emitted: ``echo.master_mix_wells`` assigns
+    one well per backbone *for the order*, so a second plate needs the same mix loaded into
+    its own row P and nothing in the picklist, the wells report or the lock would say so.
+    ``straddling`` covers a single construct split across plates; this is the case it does
+    not. A deliberate ceiling -- it will block the first legitimate two-plate order.
+
+    The construct's own ``vector.code`` chooses its mix, so the backbone it physically
+    receives is decided by the same field ``order.compose`` and ``order.verify`` use.
+    """
+    plates_used = sorted({p.plate for group in by_construct.values() for p in group})
+    if len(plates_used) > 1:
+        raise ValueError(
+            f"this order spans source plates {plates_used}, and the master mix is assigned "
+            f"one well per backbone for the whole order -- so plate {plates_used[1]} would "
+            f"draw its mix from a row P nobody has been told to load. Split the order by "
+            f"plate, or teach `echo.master_mix_wells` to assign per plate.")
+
+    mix_wells = master_mix_wells(list(vector_by_label.values()), taken=taken)
+    rows: List[Dict[str, Any]] = []
+    for label, code in vector_by_label.items():
         group = by_construct.get(label, [])
         if not group:
             continue
-        share = layout.insert_volume_nl / len(group)
-        for placement in group:
-            rows.append({
-                "Source Plate Name": source_plate_name(stamp, order_name, placement.plate,
-                                                       species, enzyme),
-                "Source Well": placement.well,
-                "Destination Plate Name": layout.destination_plate,
-                "Destination Well": destinations_by_label[label],
-                "Transfer Volume": share,
-            })
         rows.append({
-            "Source Plate Name": source_plate_name(stamp, order_name, group[0].plate,
-                                                   species, enzyme),
-            # Per vector, never per plate: LM1423's TATG/TAAT fragments cannot ligate into
-            # an AGGA/TTCC backbone, so drawing the wrong well is a dead reaction rather
-            # than a wrong tag.
-            "Source Well": layout.well_for(item.vector.code),
-            "Destination Plate Name": layout.destination_plate,
-            "Destination Well": destinations_by_label[label],
-            "Transfer Volume": layout.vector_volume_nl,
+            SOURCE_PLATE: source_names[group[0].plate],
+            SOURCE_WELL: mix_wells[code],
+            DESTINATION_PLATE: destination_plate,
+            DESTINATION_WELL: destinations_by_label[label],
+            TRANSFER_VOLUME: policy.mm_nl(insert_nl[label]),
         })
     return rows
+
+
+def source_names_for(built: Sequence, placements: Sequence[Placement], order_name: str,
+                     species: str, enzyme: str, stamp: str) -> Dict[int, str]:
+    """``{plate number: the name an order proposes for it}``. The default for ``picklist``."""
+    return {plate: source_plate_name(stamp, order_name, plate, species, enzyme)
+            for plate in sorted({p.plate for p in placements})}
+
+
+def echo_transfers(placements: Sequence[Placement], built: Sequence, order_name: str,
+                   species: str, enzyme: str, layout: PlateLayout, stamp: str,
+                   policy: EchoPolicy,
+                   concentrations: Optional[Mapping[str, float]] = None,
+                   ) -> List[Dict[str, Any]]:
+    """The eBlock half of ``picklist``, derived from ``built``.
+
+    **Fragments only. The backbone is not here** -- it is a component of the master mix,
+    not a hand-loaded well, and modelling it as a well is what let one well serve two
+    different backbones; see ``order.echo``.
+
+    Each fragment is dosed to ``policy.insert_fmol`` from its own length, so a construct's
+    total insert volume grows with its fragment count and with how long its pieces are.
+    """
+    inserts, _ = picklist_parts(placements, destinations(built), vectors_by_label(built),
+                                policy, destination_plate=layout.destination_plate,
+                                source_names=source_names_for(built, placements, order_name,
+                                                              species, enzyme, stamp),
+                                concentrations=concentrations)
+    return inserts
+
+
+def master_mix_transfers(placements: Sequence[Placement], built: Sequence,
+                         order_name: str, species: str, enzyme: str, layout: PlateLayout,
+                         stamp: str, policy: EchoPolicy,
+                         insert_nl: Optional[Mapping[str, float]] = None,
+                         ) -> List[Dict[str, Any]]:
+    """The master-mix half of ``picklist``, derived from ``built``.
+
+    ``insert_nl`` is accepted and ignored: ``picklist`` derives each construct's snapped
+    insert total from the rows it just wrote, so a caller cannot dose the mix against a
+    total nothing else agrees with.
+    """
+    _, mix = picklist_parts(placements, destinations(built), vectors_by_label(built),
+                            policy, destination_plate=layout.destination_plate,
+                            source_names=source_names_for(built, placements, order_name,
+                                                          species, enzyme, stamp))
+    return mix
+
+
+def vectors_by_label(built: Sequence) -> Dict[str, str]:
+    """``{construct label: vector code}``, the mapping ``picklist`` chooses each mix from."""
+    return {item.construct.label: item.vector.code for item in built}
 
 
 def source_plate_name(stamp: str, order_name: str, plate: int, species: str,
