@@ -49,7 +49,7 @@ about what is LOADED.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Sequence
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence
 
 # The mix sits on the SAME source plate as the eBlocks, in the row `EchoPolicy.reagent_row`
 # names, and its transfers are rows of the SAME picklist.
@@ -125,11 +125,19 @@ class EchoPolicy:
     #: has ambiguous units (``configs/order/echo.yaml``), and a correction applied in the
     #: wrong unit is a volume error that looks like a volume.
     mm_glycerol_pct: float
-    #: Catalogue numbers, stock activities and cycling steps, carried uninterpreted so a
-    #: substituted lot or a changed incubation shows up in a lock. Only printed, never read
-    #: by arithmetic.
+    #: Catalogue numbers and stock activities, carried uninterpreted so a substituted lot
+    #: shows up in a lock. Only printed, never read by arithmetic.
+    #:
+    #: **There is no `cycling` here, and that is deliberate.** It used to be, and it was the
+    #: one entry in this class that was not a transfer constant: nothing doses from it, no
+    #: refusal consults it, and the ECHO never sees it -- a person sets a block and walks
+    #: away. Worse, it was a single pinned incubation on a class that is plate-wide, so one
+    #: number served constructs of one, three and four fragments at once, and the lab SOP
+    #: says those want 20 minutes and four hours respectively. A config value that cannot be
+    #: right for every row of the plate it governs is not a default; it is a wrong answer
+    #: with a lock entry. The incubation is now rendered from the plate's own fragment
+    #: counts -- see ``write._incubation_section``.
     reagents: Mapping[str, Any] = field(default_factory=dict)
-    cycling: Mapping[str, Any] = field(default_factory=dict)
 
     def _stock_u_per_ul(self, reagent: str) -> float:
         """A reagent's stock activity, from ``reagents:``, or raise.
@@ -240,8 +248,12 @@ class EchoPolicy:
             t4_ligase_u_per_ul_rxn=float(mix["t4_ligase_u_per_ul_rxn"]),
             mm_glycerol_pct=float(mix["glycerol_pct"]),
             reagents=dict(entry.get("reagents") or {}),
-            cycling=dict(entry.get("cycling") or {}),
         )
+        # A `cycling:` block in `entry` is READ AND DROPPED, not refused. Every lock written
+        # before the incubation moved out of the config carries one, and every one of those
+        # orders is still re-emitted from its own lock; refusing would mean a placed plate
+        # could no longer have a worksheet built for it. It does not reach `to_params`, so
+        # it never propagates into a new lock.
         if policy.droplet_nl <= 0:
             raise ValueError("echo policy `droplet_nl` must be positive")
         if policy.buffer_stock_x <= 0:
@@ -286,7 +298,6 @@ class EchoPolicy:
                            "t4_ligase_u_per_ul_rxn": self.t4_ligase_u_per_ul_rxn,
                            "glycerol_pct": self.mm_glycerol_pct},
             "reagents": dict(self.reagents),
-            "cycling": dict(self.cycling),
         }
 
     # -- dosing -------------------------------------------------------------------------
@@ -504,6 +515,32 @@ def master_mix_recipe(policy: EchoPolicy, mix_nl: float, vector_bp: int,
             "used_ul": used, "load_ul": load}
 
 
+class SourceWell(NamedTuple):
+    """A well, and the plate it is on. **The unit of everything on the source side.**
+
+    An ECHO matches ``Source Plate Name`` as a string against what the bench labelled the
+    plate, so a bare well is only an address if exactly one plate is in play -- and that was
+    an assumption, not a fact. It had already spread: reagent wells were chosen by avoiding a
+    list of bare well names, ``verify_picklist`` counted a construct's transfers by asking
+    whether a bare well was a reagent well, and ``picklist_parts`` simply refused a second
+    plate because the reagent row was assigned once for the whole order. None of those were
+    decisions anybody made; they were a missing field.
+
+    With the plate carried, multi-plate stops being a special case -- reagents are assigned
+    per plate, checks compare like with like, and the only refusal left is the physical one:
+    a construct's fragments must be on ONE plate, because one reaction draws them together.
+
+    ``plate`` is the plate's NAME, never an index. An order's own plate numbering is a
+    proposal; the name is what is written on the tube rack.
+    """
+
+    plate: str
+    well: str
+
+    def __str__(self) -> str:
+        return f"{self.plate}:{self.well}" if self.plate else self.well
+
+
 @dataclass(frozen=True)
 class MixWell:
     """One reagent well: which backbone it carries, which reactions it feeds, and its volumes."""
@@ -514,30 +551,40 @@ class MixWell:
     reactions: int
     draw_ul: float
     load_ul: float
+    #: The plate this reagent is loaded onto. Reagents are hand-loaded into the reagent row
+    #: of a SOURCE plate, so a plate whose eBlocks feed reactions needs its own.
+    plate: str = ""
 
     @property
     def is_water(self) -> bool:
         return not self.vector
 
+    @property
+    def at(self) -> SourceWell:
+        return SourceWell(self.plate, self.well)
+
 
 @dataclass(frozen=True)
 class MixPlan:
-    """Every reagent well on the plate, and which one each construct draws from."""
+    """Every reagent well across every source plate, and which one each construct draws from."""
 
     wells: Sequence[MixWell]
-    #: ``{construct label: well}``. One entry per construct, always.
-    mix_well_for: Mapping[str, str]
-    water_well: str
+    #: ``{construct label: SourceWell}``. One entry per construct, always.
+    mix_well_for: Mapping[str, SourceWell]
+    #: ``{plate name: SourceWell}``. One water well PER PLATE: water is drawn into the same
+    #: reaction as the eBlocks, and an ECHO cannot draw it from a plate it is not addressing.
+    water_well_for: Mapping[str, SourceWell]
 
-    def by_well(self, well: str) -> MixWell:
+    def by_well(self, at: SourceWell) -> MixWell:
         for entry in self.wells:
-            if entry.well == well:
+            if entry.at == at:
                 return entry
-        raise KeyError(well)
+        raise KeyError(at)
 
 
 def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mapping[str, float],
-             policy: EchoPolicy, taken: Sequence[str] = ()) -> MixPlan:
+             policy: EchoPolicy, taken: Sequence[SourceWell] = (),
+             plate_of: Optional[Mapping[str, str]] = None) -> MixPlan:
     """Lay out the reagent wells, splitting a backbone's mix across as many as it needs.
 
     **A well that would be asked to hold more than ``max_working_ul`` is split, not
@@ -555,6 +602,13 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
     ``water_nl`` is each construct's pad, so the water well is sized from what is actually
     drawn rather than from a guess. It gets the same headroom for the same reason -- it is
     the last well to be surveyed on many transfers.
+
+    ``plate_of`` maps each construct to the source plate its fragments are on, and reagents
+    are laid out **per plate**: one water well and one mix well per backbone on each plate
+    that has reactions. That is not a convenience -- a reaction draws its eBlocks and its
+    mix into one destination well in one pass, so a mix on a plate the run is not addressing
+    is a reaction with no enzyme. Omitting it puts everything on one unnamed plate, which is
+    what an order-time feasibility check has.
     """
     capacity = policy.max_working_ul - policy.min_working_ul - policy.mix_headroom_ul
     if capacity <= 0:
@@ -563,48 +617,71 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
             f"dead volume plus {policy.mix_headroom_ul} uL of headroom and still dispense "
             f"anything. Lower `mix_headroom_ul` or use a larger source plate.")
 
-    by_vector: Dict[str, List[str]] = {}
-    for label in vector_by_label:
-        by_vector.setdefault(str(vector_by_label[label]), []).append(label)
+    plate_of = dict(plate_of or {})
+    # Over the union, not just the labels with a backbone: the water well is sized from what
+    # is DRAWN from it, and a construct with a pad draws whether or not a mix serves it.
+    # Sizing from `vector_by_label` alone left a well planned at zero draw that the picklist
+    # then drew from, and `verify_picklist`'s reagent branch only tests the LOAD.
+    on_plate: Dict[str, List[str]] = {}
+    for label in list(vector_by_label) + [k for k in water_nl if k not in vector_by_label]:
+        on_plate.setdefault(plate_of.get(label, ""), []).append(label)
 
     wells: List[MixWell] = []
-    assignment: Dict[str, str] = {}
-    index = 0
+    assignment: Dict[str, SourceWell] = {}
+    water_for: Dict[str, SourceWell] = {}
 
-    def next_well() -> str:
-        nonlocal index
-        index += 1
-        if index > policy.max_reagent_wells:
-            raise ValueError(
-                f"the reagent row {policy.reagent_row} is allowed "
-                f"{policy.max_reagent_wells} wells and this plate needs more. Raise "
-                f"`max_reagent_wells`, lower `mix_headroom_ul`, or split the order.")
-        return f"{policy.reagent_row}{index}"
+    for plate in sorted(on_plate):
+        index = 0
 
-    for code in sorted(by_vector):
-        labels = sorted(by_vector[code])
-        needed = _ceil_div(len(labels) * mix_nl / 1000.0, capacity)
-        needed = max(1, min(needed, len(labels)))
-        # Contiguous blocks rather than round-robin: a person loading a plate reads a
-        # cloning-instructions table, and "these twelve constructs, that well" is a block.
-        size = _ceil_div(len(labels), needed)
-        for start in range(0, len(labels), size):
-            chunk = labels[start:start + size]
-            well = next_well()
-            draw = len(chunk) * mix_nl / 1000.0
-            wells.append(MixWell(well=well, vector=code, reactions=len(chunk),
-                                 draw_ul=draw,
-                                 load_ul=policy.min_working_ul + policy.mix_headroom_ul + draw))
-            for label in chunk:
-                assignment[label] = well
+        def next_well(plate=plate) -> SourceWell:
+            nonlocal index
+            index += 1
+            if index > policy.max_reagent_wells:
+                raise ValueError(
+                    f"the reagent row {policy.reagent_row} on "
+                    f"{plate or 'the source plate'} is allowed "
+                    f"{policy.max_reagent_wells} wells and this plate needs more. Raise "
+                    f"`max_reagent_wells`, lower `mix_headroom_ul`, or split the order.")
+            return SourceWell(plate, f"{policy.reagent_row}{index}")
 
-    water_draw = sum(water_nl.values()) / 1000.0
-    water = next_well()
-    wells.append(MixWell(well=water, vector="", reactions=sum(1 for v in water_nl.values() if v > 0),
-                         draw_ul=water_draw,
-                         load_ul=policy.min_working_ul + policy.mix_headroom_ul + water_draw))
+        by_vector: Dict[str, List[str]] = {}
+        for label in on_plate[plate]:
+            if label in vector_by_label:
+                by_vector.setdefault(str(vector_by_label[label]), []).append(label)
 
-    clash = sorted({w.well for w in wells} & set(taken))
+        for code in sorted(by_vector):
+            labels = sorted(by_vector[code])
+            needed = _ceil_div(len(labels) * mix_nl / 1000.0, capacity)
+            needed = max(1, min(needed, len(labels)))
+            # Contiguous blocks rather than round-robin: a person loading a plate reads a
+            # cloning-instructions table, and "these twelve constructs, that well" is a block.
+            size = _ceil_div(len(labels), needed)
+            for start in range(0, len(labels), size):
+                chunk = labels[start:start + size]
+                at = next_well()
+                draw = len(chunk) * mix_nl / 1000.0
+                wells.append(MixWell(
+                    well=at.well, plate=at.plate, vector=code, reactions=len(chunk),
+                    draw_ul=draw,
+                    load_ul=policy.min_working_ul + policy.mix_headroom_ul + draw))
+                for label in chunk:
+                    assignment[label] = at
+
+        pads = [water_nl.get(label, 0.0) for label in on_plate[plate]]
+        water_draw = sum(pads) / 1000.0
+        # No well where nothing draws water. One plate can set the padding target for the
+        # whole order and need no padding itself, and a reagent well nobody draws from is a
+        # slot spent and a line telling the bench to pipette 25 uL that does nothing.
+        if water_draw <= 0:
+            continue
+        at = next_well()
+        wells.append(MixWell(well=at.well, plate=at.plate, vector="",
+                             reactions=sum(1 for v in pads if v > 0),
+                             draw_ul=water_draw,
+                             load_ul=policy.min_working_ul + policy.mix_headroom_ul + water_draw))
+        water_for[plate] = at
+
+    clash = sorted(str(w) for w in {w.at for w in wells} & set(taken))
     if clash:
         raise ValueError(
             f"reagent well(s) {clash} already hold an eBlock. The reagents share the "
@@ -612,10 +689,11 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
     for entry in wells:
         if entry.load_ul > policy.max_working_ul:
             raise ValueError(
-                f"reagent well {entry.well} would have to hold {entry.load_ul:.1f} uL "
+                f"reagent well {entry.at} would have to hold {entry.load_ul:.1f} uL "
                 f"against a {policy.max_working_ul} uL maximum, and splitting did not fix "
                 f"it. This is a bug in `mix_plan`, not a bad plate.")
-    return MixPlan(wells=tuple(wells), mix_well_for=assignment, water_well=water)
+    return MixPlan(wells=tuple(wells), mix_well_for=assignment,
+                   water_well_for=water_for)
 
 
 def _ceil_div(value: float, by: float) -> int:
@@ -627,8 +705,8 @@ def _ceil_div(value: float, by: float) -> int:
 def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
                     fragments_per_label: Mapping[str, int],
                     destinations_by_label: Mapping[str, str], policy: EchoPolicy, *,
-                    source_well: str, destination_well: str, transfer_volume: str,
-                    eblock_load_ul: float) -> None:
+                    source_plate: str, source_well: str, destination_well: str,
+                    transfer_volume: str, eblock_load_ul: float) -> None:
     """Everything checkable about a finished picklist, before anybody pipettes from it.
 
     These run on the EMITTED ROWS, not on the arithmetic that produced them. That is the
@@ -636,14 +714,22 @@ def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
     what changes. Each of these was reachable at some point in this module's history and
     none of them would have announced itself -- a picklist is a well-formed CSV whatever is
     wrong with it, and every well it names exists.
+
+    **Every comparison is on ``(plate, well)``.** It used to be on the bare well, which is an
+    address only while one plate is in play: two plates, and an eBlock sitting in P1 of the
+    second is counted as a master-mix transfer, so a reaction reports one mix when it has
+    none. That is a plate of empty vectors and it verifies clean.
     """
     problems: List[str] = []
     by_dest: Dict[str, List[Mapping[str, Any]]] = {}
     for row in rows:
         by_dest.setdefault(str(row[destination_well]), []).append(row)
 
-    mix_wells = {w.well for w in plan.wells if not w.is_water}
-    reagent_wells = {w.well for w in plan.wells}
+    def at(row) -> SourceWell:
+        return SourceWell(str(row[source_plate]), str(row[source_well]))
+
+    mix_wells = {w.at for w in plan.wells if not w.is_water}
+    reagent_wells = {w.at for w in plan.wells}
 
     for label, dest in destinations_by_label.items():
         group = by_dest.get(dest, [])
@@ -653,49 +739,76 @@ def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
 
         # 1. exactly one mix transfer -- none is a reaction with no enzyme or backbone,
         #    two is a double dose, and both still produce a plausible plate.
-        mixes = [r for r in group if str(r[source_well]) in mix_wells]
+        mixes = [r for r in group if at(r) in mix_wells]
         if len(mixes) != 1:
             problems.append(f"{label}: {len(mixes)} master-mix transfers into {dest}, "
                             f"expected exactly 1")
 
         # 2. never two DIFFERENT mixes -- two backbones into one reaction. Unreachable
         #    today, which is when an assertion is cheapest.
-        if len({str(r[source_well]) for r in mixes}) > 1:
+        if len({at(r) for r in mixes}) > 1:
             problems.append(f"{label}: {dest} draws from more than one master mix")
 
         # 3. every fragment present. A short reaction does not circularise, so it comes
         #    back as no colonies -- indistinguishable from a bad ligation.
         want = fragments_per_label.get(label)
-        got = [r for r in group if str(r[source_well]) not in reagent_wells]
+        got = [r for r in group if at(r) not in reagent_wells]
         if want is not None and len(got) != want:
             problems.append(f"{label}: {len(got)} eBlock transfers into {dest}, "
                             f"expected {want}")
 
-        # 4. the reaction lands on its nominal volume, read off the rows themselves.
+        # 4. ONE SOURCE PLATE per reaction. An ECHO draws a destination well's transfers
+        #    in one pass, so a fragment or a mix on a plate the pass is not addressing is
+        #    simply not delivered -- and every check above still passes, because a mix from
+        #    the WRONG plate's reagent row is still a well in `mix_wells`. This is the check
+        #    the emitted-rows layer did not gain when the source well grew a plate.
+        on_plates = {at(r).plate for r in group}
+        if len(on_plates) > 1:
+            problems.append(f"{label}: {dest} draws from source plates "
+                            f"{sorted(on_plates)}, and one reaction is filled in one pass")
+
+        # 5. the reaction lands on its nominal volume, read off the rows themselves.
         total = sum(float(r[transfer_volume]) for r in group)
         if abs(total - policy.reaction_ul * 1000.0) > 1e-6:
             problems.append(f"{label}: {dest} totals {total:.0f} nL, expected "
                             f"{policy.reaction_ul * 1000:.0f}")
 
-    # 5. droplets, over every row rather than per construct.
+    # 6. droplets, over every row rather than per construct.
     bad = [r for r in rows if float(r[transfer_volume]) % policy.droplet_nl != 0]
     if bad:
         problems.append(f"{len(bad)} transfer(s) are not a whole "
                         f"{policy.droplet_nl:g} nL droplet")
 
-    # 6. sufficiency: what each well is asked for over the intended runs, against what it
+    # 7. sufficiency: what each well is asked for over the intended runs, against what it
     #    can actually give up. This is the check whose absence let a 72.85 uL mix be
     #    emitted into a 65 uL well and reported as fine.
-    draw: Dict[str, float] = {}
+    draw: Dict[SourceWell, float] = {}
     for row in rows:
-        draw[str(row[source_well])] = draw.get(str(row[source_well]), 0.0) \
-            + float(row[transfer_volume]) / 1000.0
+        draw[at(row)] = draw.get(at(row), 0.0) + float(row[transfer_volume]) / 1000.0
     for well, per_run in sorted(draw.items()):
         if well in reagent_wells:
             entry = plan.by_well(well)
             if entry.load_ul > policy.max_working_ul:
                 problems.append(f"reagent well {well} must hold {entry.load_ul:.1f} uL "
                                 f"against a {policy.max_working_ul:.0f} uL maximum")
+            # **The draw the rows actually ask for, against what the well can give up.**
+            # Until this existed the reagent branch tested only the LOAD -- a number the
+            # plan computed from its own reaction count -- so a well was checked against
+            # what `mix_plan` intended to put in it and never against what the emitted rows
+            # take out. The two agree only while the planner and the row emitter agree, and
+            # they have already diverged once, for the water well (see `mix_plan`).
+            #
+            # ONE run, deliberately, where an eBlock well below is checked for
+            # `intended_runs`. A reagent well is loaded to one run's draw plus dead volume
+            # and headroom; the mix is made fresh because it carries enzyme, so a second
+            # run means making it again rather than drawing it down twice. The asymmetry
+            # is the intent, and stating it here is what stops it reading as an oversight.
+            usable = entry.load_ul - policy.min_working_ul
+            if per_run > usable + 1e-9:
+                problems.append(
+                    f"reagent well {well} is loaded to {entry.load_ul:.1f} uL, of which "
+                    f"{usable:.1f} uL sits above the {policy.min_working_ul:g} uL the "
+                    f"plate cannot reach, and the picklist draws {per_run:.1f} uL from it")
             continue
         needed = policy.min_working_ul + per_run * policy.intended_runs
         if needed > eblock_load_ul:

@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import echo as echo_mod
-from .echo import EchoPolicy, check_mix_is_coherent
+from .echo import EchoPolicy
 
 #: Rows and columns per format. Row-major fill (A1, A2, ... A12, B1) matches what the
 #: lab's script produces, so a plate laid out here can be read by someone used to those.
@@ -111,7 +111,15 @@ def wells(plate_format: int) -> List[str]:
 
 @dataclass(frozen=True)
 class Placement:
-    """One synthesised fragment in one source well."""
+    """One synthesised fragment in one source well.
+
+    ``plate`` is an INDEX -- which of the order's own plates we asked the vendor for -- and
+    it is what the xlsx sheets and ``fragment_name`` carry. ``plate_name`` is what the plate
+    is actually called, which is a different thing and is only known once the DNA has
+    shipped: the vendor assigns it. Everything on the source side of a picklist is keyed on
+    ``(plate_name, well)`` -- see ``echo.SourceWell`` -- and an order-time check, which has
+    no real plate, supplies the name it proposed.
+    """
 
     plate: int
     well: str
@@ -119,6 +127,7 @@ class Placement:
     sequence: str
     construct: str
     fragment_index: int
+    plate_name: str = ""
 
 
 def fragment_name(order_name: str, plate: int, well: str, construct: str,
@@ -199,7 +208,18 @@ def distinct(placements: Sequence[Placement]) -> List[Placement]:
     return out
 
 
-def straddling(placements: Sequence[Placement]) -> Dict[str, List[int]]:
+def plate_key(placement: Placement):
+    """How a placement's plate is identified: its name where it has one, else its index.
+
+    One function so ``straddling`` and ``picklist_parts`` cannot disagree about what "the
+    same plate" means -- which they would the moment one compared names and the other
+    indices, and the disagreement is a construct dosed from a plate the run is not
+    addressing.
+    """
+    return placement.plate_name or placement.plate
+
+
+def straddling(placements: Sequence[Placement]) -> Dict[str, List]:
     """Constructs whose fragments sit on more than one source plate.
 
     An ECHO run addresses one source plate at a time, so a construct whose pieces straddle
@@ -212,8 +232,9 @@ def straddling(placements: Sequence[Placement]) -> Dict[str, List[int]]:
     """
     plates_by: Dict[str, set] = {}
     for placement in placements:
-        plates_by.setdefault(placement.construct, set()).add(placement.plate)
-    return {name: sorted(found) for name, found in plates_by.items() if len(found) > 1}
+        plates_by.setdefault(placement.construct, set()).add(plate_key(placement))
+    return {name: sorted(found, key=str) for name, found in plates_by.items()
+            if len(found) > 1}
 
 
 #: The destination plate is a 96 whatever the source format is -- an order of 384
@@ -222,25 +243,37 @@ def straddling(placements: Sequence[Placement]) -> Dict[str, List[int]]:
 DESTINATION_FORMAT = 96
 
 
-def destinations(built: Sequence) -> Dict[str, str]:
+def destinations(labels: Sequence[str]) -> Dict[str, str]:
     """``{construct label: destination well}``. One reaction per construct, derived once.
 
-    Two callers -- the ECHO worksheet and the cloning instructions -- and they must agree
-    about which well a construct is assembled in, or the sheet a person pipettes from and
-    the sheet they read describe different plates. Each deriving its own ``zip`` is how
-    that drifts, and the drift is invisible: both are well-formed.
+    **Takes labels, not ``built``, because there were two of these.** The order-time
+    feasibility check has construct objects and a worksheet has a table, so each grew its
+    own copy -- and they answered differently on a duplicate label, one keeping the last and
+    one de-duplicating first. Two derivations of one fact is what this module keeps warning
+    about; the argument does not weaken because the two callers hold different shapes. The
+    shape they share is a list of labels in plate order.
 
     Over capacity raises rather than truncating. ``zip`` stopped at the last well and left
     the remaining constructs with no destination at all -- a worksheet that is simply
     short, which reads as a plate someone chose not to fill.
     """
     names = wells(DESTINATION_FORMAT)
-    labels = [item.construct.label for item in built]
+    labels = list(labels)
     if len(labels) > len(names):
         raise ValueError(
             f"{len(labels)} constructs need {len(labels)} assembly reactions, and a "
             f"{DESTINATION_FORMAT}-well destination plate holds {len(names)}. Split the "
             f"order; nothing here may quietly leave the remainder unplaced.")
+    # After the capacity refusal, which is the coarser fact. Two items under one label would
+    # `zip` to two wells and then collapse to whichever came last, so one of them silently
+    # loses its reaction while the plate still looks full. `order.worksheet.destinations`
+    # de-duplicates first and would answer differently -- the same fact from the other side.
+    duplicated = sorted({label for label in labels if labels.count(label) > 1})
+    if duplicated:
+        raise ValueError(
+            f"{len(duplicated)} construct label(s) appear more than once in this order, e.g. "
+            f"{duplicated[:3]}. A label names one reaction and one destination well; two "
+            f"items sharing one would leave a reaction unassigned and nothing would say so.")
     return dict(zip(labels, names))
 
 
@@ -281,7 +314,7 @@ def picklist_parts(placements: Sequence[Placement],
     One function, because there is one file, and both ``write_order`` and ``relayout.emit``
     go through it. Its arguments are the *table's* vocabulary -- placements and two
     mappings -- rather than ``built``, because a relayout holds a DataFrame and no construct
-    objects; ``echo_transfers`` and ``master_mix_transfers`` adapt from ``built``.
+    objects; ``echo_transfers`` adapts from ``built``.
 
     **One picklist, not two, though the lab's protocol reads like two.** It numbers two
     transfer steps and centrifuges "ECHO plates (MM and eBlocks)", but the mix sits in row P
@@ -299,20 +332,39 @@ def picklist_parts(placements: Sequence[Placement],
     per-tube quantification is ``docs/TODO.md`` 11d.
     """
     measured = dict(concentrations or {})
+    names = {int(k): str(v) for k, v in source_names.items()}
+
+    def at(placement: Placement) -> echo_mod.SourceWell:
+        return source_well_of(placement, names)
+
     by_construct: Dict[str, List[Placement]] = {}
     for placement in placements:
         by_construct.setdefault(placement.construct, []).append(placement)
+
+    # A construct's fragments must be on ONE plate, because one reaction draws them all
+    # together in one pass and its mix comes from the reagent row of that same plate. This
+    # replaces a blanket refusal of a second source plate -- which was never a physical
+    # constraint, only the reagent row having been assigned once for the whole order.
+    split = {label: sorted({at(p).plate for p in group}) for label, group in by_construct.items()}
+    split = {label: found for label, found in split.items() if len(found) > 1}
+    if split:
+        raise ValueError(
+            f"{len(split)} construct(s) draw fragments from more than one source plate, and "
+            f"one reaction takes them all in one pass -- the destination well would be "
+            f"partly filled, cycle anyway and give colonies. First: {sorted(split)[:3]}")
+    plate_of = {label: at(group[0]).plate for label, group in by_construct.items()}
 
     rows: List[Dict[str, Any]] = []
     insert_nl: Dict[str, float] = {}
     for label in destinations_by_label:
         for placement in by_construct.get(label, []):
-            ng_per_ul = measured.get(placement.well, policy.eblock_stock_ng_ul)
+            where = at(placement)
+            ng_per_ul = measured.get(where, policy.eblock_stock_ng_ul)
             volume = policy.insert_nl(len(placement.sequence), ng_per_ul)
             insert_nl[label] = insert_nl.get(label, 0.0) + volume
             rows.append({
-                SOURCE_PLATE: source_names[placement.plate],
-                SOURCE_WELL: placement.well,
+                SOURCE_PLATE: where.plate,
+                SOURCE_WELL: where.well,
                 DESTINATION_PLATE: destination_plate,
                 DESTINATION_WELL: destinations_by_label[label],
                 TRANSFER_VOLUME: volume,
@@ -326,36 +378,33 @@ def picklist_parts(placements: Sequence[Placement],
     # buffer and enzyme are constant. Without it the biggest insert takes the smallest mix
     # and the dose swings by the same ratio -- with every reaction still landing on its
     # nominal volume, which is what makes it invisible. See `echo.pad_target_nl`.
+    #
+    # The target is ONE number across every plate, not one per plate: it is what makes the
+    # mix draw a single constant, and two plates dosed to two targets would need two mixes
+    # of different composition for one backbone.
     target = echo_mod.pad_target_nl(insert_nl)
-    taken = [p.well for p in placements]
-    plates_used = sorted({p.plate for p in placements})
-    # RESTORED after being dropped in the move to `mix_plan`: the reagent row is assigned
-    # once for the ORDER, so a construct on plate 2 would draw its mix and its water from a
-    # row nobody has been told to load on that plate. `straddling` covers one construct
-    # split across plates; this is the case it does not. A deliberate ceiling.
-    if len(plates_used) > 1:
-        raise ValueError(
-            f"this order spans source plates {plates_used}, and the reagent wells are "
-            f"assigned once for the whole order -- so plate {plates_used[1]} would draw its "
-            f"mix and water from a row nobody has been told to load. Split the order by "
-            f"plate, or teach `echo.mix_plan` to assign per plate.")
-    reagent_plate = plates_used[0] if plates_used else 1
-
     pads = {label: echo_mod.pad_nl(insert_nl[label], target) for label in insert_nl}
-    # Every construct now presents the same padded insert, so the mix draw is one number.
-    padded = {label: target for label in insert_nl}
+    # **Through `pads`, not a dict of the target repeated.** The check exists to catch a
+    # padding bug, and `{label: target for label in insert_nl}` is constant by
+    # construction -- it could only ever prove that this line had been written that way.
+    # Summing the two quantities the water rows are actually emitted from puts `pad_nl` on
+    # the path, so a pad that does not close the gap is refused here rather than surviving
+    # to `verify_picklist`'s reaction-total check on the far side of the row emitter.
+    padded = {label: insert_nl[label] + pads[label] for label in insert_nl}
     mix_draw = policy.mm_nl(target)
 
-    # Reagent wells, INCLUDING the split of any mix too large for one well. `mix_plan` is
-    # what turned "this plate cannot be loaded" from a fact nobody computed into a layout.
-    plan = echo_mod.mix_plan(served, mix_draw, pads, policy, taken=taken)
+    # Reagent wells, per plate, INCLUDING the split of any mix too large for one well.
+    plan = echo_mod.mix_plan(served, mix_draw, pads, policy,
+                             taken=[at(p) for p in placements],
+                             plate_of={label: plate_of[label] for label in served})
 
     for label in destinations_by_label:
         if pads.get(label, 0.0) <= 0:
             continue                      # the construct that set the target needs none
+        water = plan.water_well_for[plate_of[label]]
         rows.append({
-            SOURCE_PLATE: source_names[reagent_plate],
-            SOURCE_WELL: plan.water_well,
+            SOURCE_PLATE: water.plate,
+            SOURCE_WELL: water.well,
             DESTINATION_PLATE: destination_plate,
             DESTINATION_WELL: destinations_by_label[label],
             TRANSFER_VOLUME: pads[label],
@@ -363,14 +412,19 @@ def picklist_parts(placements: Sequence[Placement],
 
     # Kept as a check rather than deleted: it is what would catch a padding bug, and it is
     # the invariant the whole scheme rests on.
-    check_mix_is_coherent(served, padded)
-    mix = [{
-        SOURCE_PLATE: source_names[by_construct[label][0].plate],
-        SOURCE_WELL: plan.mix_well_for[label],
-        DESTINATION_PLATE: destination_plate,
-        DESTINATION_WELL: destinations_by_label[label],
-        TRANSFER_VOLUME: mix_draw,
-    } for label in destinations_by_label if label in served and by_construct.get(label)]
+    echo_mod.check_mix_is_coherent(served, padded)
+    mix = []
+    for label in destinations_by_label:
+        if label not in served or not by_construct.get(label):
+            continue
+        where = plan.mix_well_for[label]
+        mix.append({
+            SOURCE_PLATE: where.plate,
+            SOURCE_WELL: where.well,
+            DESTINATION_PLATE: destination_plate,
+            DESTINATION_WELL: destinations_by_label[label],
+            TRANSFER_VOLUME: mix_draw,
+        })
 
     # On the EMITTED rows, not on the arithmetic that made them -- the volumes are already
     # right by construction, and construction is what changes. See `echo.verify_picklist`.
@@ -378,22 +432,53 @@ def picklist_parts(placements: Sequence[Placement],
         rows + mix, plan,
         {label: len(group) for label, group in by_construct.items()},
         {label: well for label, well in destinations_by_label.items() if label in served},
-        policy, source_well=SOURCE_WELL, destination_well=DESTINATION_WELL,
-        transfer_volume=TRANSFER_VOLUME, eblock_load_ul=policy.eblock_load_ul)
+        policy, source_plate=SOURCE_PLATE, source_well=SOURCE_WELL,
+        destination_well=DESTINATION_WELL, transfer_volume=TRANSFER_VOLUME,
+        eblock_load_ul=policy.eblock_load_ul)
     return rows, mix, plan
 
 
+def source_well_of(placement: Placement,
+                   source_names: Optional[Mapping[int, str]] = None) -> echo_mod.SourceWell:
+    """A placement's address as the instrument reads it. **One resolution, not two.**
+
+    ``plate_name`` where the placement has one -- it does once the DNA has shipped -- and
+    otherwise the name the caller proposed for that plate index. Both callers that dose a
+    plate go through this: ``picklist_parts`` computes the transfers and ``pad_target_for``
+    computes the padded insert the instructions print, and a concentration looked up under
+    two different keys is a mix volume in the document that disagrees with the picklist
+    beside it. That is exactly the shape of defect this package keeps finding: two
+    derivations of one fact, both well-formed.
+
+    A plate index with no name is a refusal, not a blank: an unnamed plate reaches the ECHO
+    as an empty ``Source Plate Name`` and matches nothing on the deck.
+    """
+    if placement.plate_name:
+        return echo_mod.SourceWell(placement.plate_name, placement.well)
+    names = dict(source_names or {})
+    if placement.plate not in names:
+        raise ValueError(
+            f"placement {placement.construct} fragment {placement.fragment_index} is on "
+            f"plate index {placement.plate} and nothing names that plate. An ECHO matches "
+            f"`Source Plate Name` as a string; an unnamed plate matches nothing on the deck.")
+    return echo_mod.SourceWell(str(names[placement.plate]), placement.well)
+
+
 def pad_target_for(placements: Sequence[Placement], policy: EchoPolicy,
-                   concentrations: Optional[Mapping[str, float]] = None) -> float:
+                   concentrations: Optional[Mapping[str, float]] = None,
+                   source_names: Optional[Mapping[int, str]] = None) -> float:
     """The plate's padded insert volume, derived the same way ``picklist_parts`` derives it.
 
     A second caller needs this number to print the mix volume, and re-deriving it inline
     would be two answers to one question -- the failure this module keeps warning about.
+    That extends to how a tube is ADDRESSED: both go through ``source_well_of``, so a
+    measured concentration cannot be found by one and missed by the other.
     """
     measured = dict(concentrations or {})
     totals: Dict[str, float] = {}
     for placement in placements:
-        ng = measured.get(placement.well, policy.eblock_stock_ng_ul)
+        where = source_well_of(placement, source_names)
+        ng = measured.get(where, policy.eblock_stock_ng_ul)
         totals[placement.construct] = totals.get(placement.construct, 0.0) + \
             policy.insert_nl(len(placement.sequence), ng)
     return echo_mod.pad_target_nl(totals)
@@ -421,29 +506,12 @@ def echo_transfers(placements: Sequence[Placement], built: Sequence, order_name:
     total insert volume grows with its fragment count and with how long its pieces are.
     """
     inserts, _, _ = picklist_parts(
-        placements, destinations(built), vectors_by_label(built), policy,
+        placements, destinations([item.construct.label for item in built]),
+        vectors_by_label(built), policy,
         destination_plate=layout.destination_plate,
         source_names=source_names_for(built, placements, order_name, species, enzyme, stamp),
         concentrations=concentrations)
     return inserts
-
-
-def master_mix_transfers(placements: Sequence[Placement], built: Sequence,
-                         order_name: str, species: str, enzyme: str, layout: PlateLayout,
-                         stamp: str, policy: EchoPolicy,
-                         insert_nl: Optional[Mapping[str, float]] = None,
-                         ) -> List[Dict[str, Any]]:
-    """The master-mix half of ``picklist``, derived from ``built``.
-
-    ``insert_nl`` is accepted and ignored: ``picklist`` derives each construct's snapped
-    insert total from the rows it just wrote, so a caller cannot dose the mix against a
-    total nothing else agrees with.
-    """
-    _, mix = picklist_parts(placements, destinations(built), vectors_by_label(built),
-                            policy, destination_plate=layout.destination_plate,
-                            source_names=source_names_for(built, placements, order_name,
-                                                          species, enzyme, stamp))
-    return mix
 
 
 def vectors_by_label(built: Sequence) -> Dict[str, str]:
