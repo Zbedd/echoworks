@@ -148,20 +148,37 @@ class EchoPolicy:
         return float(value)
 
     def vector_ng_per_ul(self, code: str) -> float:
-        """This backbone's assumed miniprep concentration.
+        """This backbone's miniprep concentration.
 
         A scalar serves every backbone; a mapping may name one per code, with ``default``
         as the fallback. A missing code with no default raises rather than guessing -- the
         concentration decides how much of the mix is vector, so a guess is a backbone dose
         nobody chose and one that no transfer volume would reveal.
+
+        **A named code whose value is null is a refusal, not a hole to fall through**, and
+        it is how this config records a backbone nobody has quantified. The distinction
+        matters because the failure it prevents is silent in both directions: too little
+        vector under-doses the ligation, too much over-doses it, and either way the mix is
+        made, the plate cycles and the picklist is byte-identical. A number that was never
+        measured is worse than no number, so ``null`` says so out loud and stops the run in
+        front of whoever is preparing it.
         """
         stock = self.vector_stock_ng_ul
         if not isinstance(stock, Mapping):
             return float(stock)
-        if code in stock:
-            return float(stock[code])
-        if "default" in stock:
-            return float(stock["default"])
+        for key in (code, "default"):
+            if key in stock:
+                value = stock[key]
+                if value is None:
+                    raise ValueError(
+                        f"`vector_stock_ng_ul` names {code!r} with no value, which is how "
+                        f"this config records a backbone whose miniprep has not been "
+                        f"quantified. Nanodrop it and put the number in "
+                        f"`configs/order/echo.yaml`, or point `--echo-config` at a copy "
+                        f"carrying today's preps. It decides the vector/water split in "
+                        f"every mix well; no transfer volume would show it was wrong."
+                        + ("" if key == code else f" (matched via `default`, not {code!r}.)"))
+                return float(value)
         raise ValueError(
             f"`vector_stock_ng_ul` names {sorted(stock)} and not {code!r}, and has no "
             f"`default`. Add the miniprep concentration for that backbone.")
