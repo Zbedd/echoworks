@@ -38,12 +38,58 @@ from .echo import EchoPolicy
 #: lab's script produces, so a plate laid out here can be read by someone used to those.
 FORMATS: Dict[int, Tuple[int, int]] = {96: (8, 12), 384: (16, 24)}
 
+#: **How many wells a plate TYPE has. The one place a plate's name becomes its geometry.**
+#:
+#: A plate had two representations and nothing reconciled them: `plate_format: 384` in
+#: `configs/order/golden_gate.yaml`, an integer that decided how many source wells
+#: `lay_out` allocated, and `source_plate.type: 384PP` in `configs/order/echo.yaml`, a
+#: string that carried the working volumes and the ECHO calibration. Set the first to 96
+#: and leave the second and the order laid its eBlocks out across 96 wells while the
+#: reagents went to `P1` -- a well that does not exist on a 96-well plate, on a plate the
+#: instrument was told was a 384PP. Every check passed.
+#:
+#: A data file's schema is knowledge and lives in `src/` (CLAUDE.md ## Layout), and the
+#: geometry of a catalogue plate is exactly that: `384PP` HAS 384 wells, and no config may
+#: say otherwise. `PlateLayout` derives its format from the policy's plate type, so the
+#: type is the single fact and the integer is gone from the config.
+SOURCE_PLATE_FORMATS: Dict[str, int] = {"384PP": 384, "384LDV": 384, "6RES": 6}
+
+#: The same, for the reaction plate. `DESTINATION_FORMAT = 96` was a module constant beside
+#: a `destination_plate.type: PCR96` in the config, which is the same duplication one plate
+#: further on -- and the constant won, so a config naming a 384 destination still refused
+#: the 97th construct.
+DESTINATION_PLATE_FORMATS: Dict[str, int] = {"PCR96": 96, "PCR384": 384}
+
+
+def _format_of(plate_type: str, table: Mapping[str, int], what: str) -> int:
+    """A plate type's well count, or refuse. Never guessed from the digits in the name.
+
+    Parsing `384` out of `384PP` would accept `384XYZ` and invent a geometry for a plate
+    nobody has characterised -- and the working volumes that come with a plate type are not
+    derivable from its well count at all.
+    """
+    if plate_type not in table:
+        raise ValueError(
+            f"{what} plate type {plate_type!r} is not one this repo knows the geometry of "
+            f"({sorted(table)}). Add it to `plates.{'SOURCE' if what == 'source' else 'DESTINATION'}_PLATE_FORMATS` "
+            f"deliberately -- the well count is not something to read off the name.")
+    return table[plate_type]
+
 
 @dataclass(frozen=True)
 class PlateLayout:
     """How an order is laid out and transferred. Every number a person would argue about."""
 
+    #: **Derived from the ECHO policy's plate types, not configured.** Both used to be
+    #: written down a second time -- ``plate_format: 384`` in the layout beside
+    #: ``source_plate.type: 384PP`` in the echo config, and a ``DESTINATION_FORMAT = 96``
+    #: module constant beside ``destination_plate.type: PCR96`` -- with nothing reconciling
+    #: either pair. A plate type IS a geometry (``plates.SOURCE_PLATE_FORMATS``), so the
+    #: type is the fact and these are read off it.
     plate_format: int
+    destination_format: int
+    #: The reaction plate's NAME, which is a different thing from its type: the type says
+    #: how many wells it has, the name is what the ECHO matches against the deck.
     destination_plate: str
     dedupe: bool
 
@@ -65,35 +111,51 @@ class PlateLayout:
     # name to type twice. See that module.
 
     @classmethod
-    def from_mapping(cls, entry: Mapping[str, Any]) -> "PlateLayout":
-        """Read a layout, ignoring the three retired keys rather than refusing them.
+    def from_mapping(cls, entry: Mapping[str, Any], policy: EchoPolicy) -> "PlateLayout":
+        """Read a layout. **The plate geometries come from the policy, not from here.**
 
-        Every order folder is re-read as ``PlateLayout.from_mapping`` straight out of its
-        own lock, and every lock written before this carries ``insert_volume_nl``,
-        ``vector_volume_nl`` and ``vector_well``. Refusing them would mean a placed order
-        could no longer be re-read from the record of what it bought -- the argument
-        ``SlurmResources`` makes about ``window`` and ``begin``, and the reason this change
-        needs no migration. They are dropped from ``to_params``, so they never reach a new
-        lock.
+        ``policy`` is required because a source plate and a reaction plate each had two
+        representations, and neither pair was reconciled: ``plate_format`` here against
+        ``source_plate.type`` there, and ``DESTINATION_FORMAT`` in this module against
+        ``destination_plate.type``. The echo config is the one that also carries the working
+        volumes and the calibration, so it is the one that wins; this reads the geometry off
+        it (``plates.SOURCE_PLATE_FORMATS``).
+
+        ``plate_format`` in the entry is therefore RETIRED -- and unlike
+        ``insert_volume_nl``, ``vector_volume_nl`` and ``vector_well``, which are read and
+        dropped in silence, a value that DISAGREES with the policy is refused. Those three
+        were superseded outright; this one is still true of every lock ever written and is
+        merely no longer authoritative, so the only way it can be wrong is if somebody
+        edited it meaning it -- and dropping an edit somebody meant is worse than refusing
+        it. An agreeing value is dropped without a word.
         """
-        required = ("plate_format", "destination_plate", "dedupe")
+        required = ("destination_plate", "dedupe")
         missing = sorted(set(required) - set(entry))
         if missing:
             raise ValueError(f"plate layout is missing {missing}")
-        plate_format = int(entry["plate_format"])
-        if plate_format not in FORMATS:
-            raise ValueError(f"plate format {plate_format} is not one of {sorted(FORMATS)}")
+        plate_format = _format_of(policy.source_plate_type, SOURCE_PLATE_FORMATS, "source")
+        stated = entry.get("plate_format")
+        if stated is not None and int(stated) != plate_format:
+            raise ValueError(
+                f"the layout says `plate_format: {int(stated)}` and the echo policy says "
+                f"the source plate is a {policy.source_plate_type}, which has "
+                f"{plate_format} wells. One plate, one geometry: the plate TYPE is the "
+                f"authority now -- it is what carries the working volumes and the "
+                f"calibration too -- so drop `plate_format` from the layout, or name the "
+                f"plate type you actually mean.")
         return cls(plate_format=plate_format,
+                   destination_format=_format_of(policy.destination_plate_type,
+                                                 DESTINATION_PLATE_FORMATS, "destination"),
                    destination_plate=str(entry["destination_plate"]),
                    dedupe=bool(entry["dedupe"]))
 
     def to_params(self) -> Dict[str, Any]:
         # Written back in the shape it was read, so a lock fed in as a config gives the
-        # same run -- the test CLAUDE.md ## Configs sets for a lock. The three retired keys
-        # are accepted by `from_mapping` and absent here, which is what stops them reaching
-        # a new lock while old locks stay readable.
-        return {"plate_format": self.plate_format,
-                "destination_plate": self.destination_plate,
+        # same run -- the test CLAUDE.md ## Configs sets for a lock. `plate_format` and
+        # `destination_format` are DERIVED and are absent here for the same reason the
+        # three retired keys are: a lock that restated them could disagree with the plate
+        # type beside it, which is the duplication this change removes.
+        return {"destination_plate": self.destination_plate,
                 "dedupe": self.dedupe}
 
     @property
@@ -237,13 +299,7 @@ def straddling(placements: Sequence[Placement]) -> Dict[str, List]:
             if len(found) > 1}
 
 
-#: The destination plate is a 96 whatever the source format is -- an order of 384
-#: synthesised fragments is nothing like 384 reactions, and the reaction plate is the one
-#: a person pipettes into. Named rather than repeated so the two readers of it agree.
-DESTINATION_FORMAT = 96
-
-
-def destinations(labels: Sequence[str]) -> Dict[str, str]:
+def destinations(labels: Sequence[str], plate_format: int) -> Dict[str, str]:
     """``{construct label: destination well}``. One reaction per construct, derived once.
 
     **Takes labels, not ``built``, because there were two of these.** The order-time
@@ -256,13 +312,19 @@ def destinations(labels: Sequence[str]) -> Dict[str, str]:
     Over capacity raises rather than truncating. ``zip`` stopped at the last well and left
     the remaining constructs with no destination at all -- a worksheet that is simply
     short, which reads as a plate someone chose not to fill.
+
+    ``plate_format`` is passed rather than read from a module constant. It was
+    ``DESTINATION_FORMAT = 96`` sitting beside a ``destination_plate.type`` in the config,
+    and the constant won: a config naming a 384-well reaction plate still refused the 97th
+    construct. Every caller has a ``PlateLayout``, which derives it from the policy's plate
+    type -- ``layout.destination_format``.
     """
-    names = wells(DESTINATION_FORMAT)
+    names = wells(plate_format)
     labels = list(labels)
     if len(labels) > len(names):
         raise ValueError(
             f"{len(labels)} constructs need {len(labels)} assembly reactions, and a "
-            f"{DESTINATION_FORMAT}-well destination plate holds {len(names)}. Split the "
+            f"{plate_format}-well destination plate holds {len(names)}. Split the "
             f"order; nothing here may quietly leave the remainder unplaced.")
     # After the capacity refusal, which is the coarser fact. Two items under one label would
     # `zip` to two wells and then collapse to whichever came last, so one of them silently
@@ -291,23 +353,30 @@ PICKLIST_COLUMNS = (SOURCE_PLATE, SOURCE_WELL, DESTINATION_PLATE, DESTINATION_WE
 
 
 def picklist(placements: Sequence[Placement], destinations_by_label: Mapping[str, str],
-             vector_by_label: Mapping[str, str], policy: EchoPolicy, *,
+             vector_by_label: Mapping[str, str], policy: EchoPolicy,
+             enzyme_by_vector: Mapping[str, str], *,
              destination_plate: str, source_names: Mapping[int, str],
              concentrations: Optional[Mapping[str, float]] = None,
-             ) -> List[Dict[str, Any]]:
+             occupied: Sequence["echo_mod.SourceWell"] = (),
+             overwrite_reagent_wells: bool = False) -> List[Dict[str, Any]]:
     """The whole picklist, eBlock rows then master-mix rows. See ``picklist_parts``."""
     inserts, mix, _ = picklist_parts(placements, destinations_by_label, vector_by_label,
-                                     policy, destination_plate=destination_plate,
+                                     policy, enzyme_by_vector,
+                                     destination_plate=destination_plate,
                                      source_names=source_names,
-                                     concentrations=concentrations)
+                                     concentrations=concentrations, occupied=occupied,
+                                     overwrite_reagent_wells=overwrite_reagent_wells)
     return inserts + mix
 
 
 def picklist_parts(placements: Sequence[Placement],
                    destinations_by_label: Mapping[str, str],
-                   vector_by_label: Mapping[str, str], policy: EchoPolicy, *,
+                   vector_by_label: Mapping[str, str], policy: EchoPolicy,
+                   enzyme_by_vector: Mapping[str, str], *,
                    destination_plate: str, source_names: Mapping[int, str],
                    concentrations: Optional[Mapping[str, float]] = None,
+                   occupied: Sequence["echo_mod.SourceWell"] = (),
+                   overwrite_reagent_wells: bool = False,
                    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], "echo_mod.MixPlan"]:
     """**The** ECHO picklist: every eBlock transfer, then every master-mix transfer.
 
@@ -327,9 +396,20 @@ def picklist_parts(placements: Sequence[Placement],
     and only the caller knows which it holds.
 
     ``concentrations`` maps a source well to its measured ng/uL, falling back to
-    ``policy.eblock_stock_ng_ul``. No caller passes it yet -- an eBlock resuspended to half
-    the assumed stock is dosed at half the molecules with nothing saying so, and wiring in
-    per-tube quantification is ``docs/TODO.md`` 11d.
+    ``policy.eblock_stock_ng_ul``. A worksheet passes the delivered platemap's per-tube
+    yields divided by ``policy.resuspension_ul``; an order-time feasibility check has no
+    platemap and gets the assumption.
+
+    ``enzyme_by_vector`` maps each backbone code to the assembly enzyme it is cut with --
+    ``configs/order/vectors.yaml``'s own ``enzyme:``. It is required and has no fallback: the
+    mix is made per backbone and dosing every one of them BsaI, which is what a pinned
+    ``bsai_u_per_ul_rxn`` did, gives a SapI backbone an enzyme that cannot cut its vector.
+
+    ``occupied`` is every well of the SOURCE PLATES that holds something, ours or anyone
+    else's, and it exists because a delivered plate is shared -- 272 tubes on the r09 plate
+    against our 83. It is unioned with our own placements and reaches ``echo.mix_plan``,
+    which walks the reagent row past whatever is in the way. Passing nothing means "nothing
+    else is on these plates", which is true of an order-time check and of no real plate.
     """
     measured = dict(concentrations or {})
     names = {int(k): str(v) for k, v in source_names.items()}
@@ -394,9 +474,10 @@ def picklist_parts(placements: Sequence[Placement],
     mix_draw = policy.mm_nl(target)
 
     # Reagent wells, per plate, INCLUDING the split of any mix too large for one well.
-    plan = echo_mod.mix_plan(served, mix_draw, pads, policy,
-                             taken=[at(p) for p in placements],
-                             plate_of={label: plate_of[label] for label in served})
+    plan = echo_mod.mix_plan(served, mix_draw, pads, policy, enzyme_by_vector,
+                             taken=list(occupied) + [at(p) for p in placements],
+                             plate_of={label: plate_of[label] for label in served},
+                             overwrite_reagent_wells=overwrite_reagent_wells)
 
     for label in destinations_by_label:
         if pads.get(label, 0.0) <= 0:
@@ -433,8 +514,7 @@ def picklist_parts(placements: Sequence[Placement],
         {label: len(group) for label, group in by_construct.items()},
         {label: well for label, well in destinations_by_label.items() if label in served},
         policy, source_plate=SOURCE_PLATE, source_well=SOURCE_WELL,
-        destination_well=DESTINATION_WELL, transfer_volume=TRANSFER_VOLUME,
-        eblock_load_ul=policy.eblock_load_ul)
+        destination_well=DESTINATION_WELL, transfer_volume=TRANSFER_VOLUME)
     return rows, mix, plan
 
 
@@ -506,8 +586,9 @@ def echo_transfers(placements: Sequence[Placement], built: Sequence, order_name:
     total insert volume grows with its fragment count and with how long its pieces are.
     """
     inserts, _, _ = picklist_parts(
-        placements, destinations([item.construct.label for item in built]),
-        vectors_by_label(built), policy,
+        placements, destinations([item.construct.label for item in built],
+                                 layout.destination_format),
+        vectors_by_label(built), policy, enzymes_by_vector(built),
         destination_plate=layout.destination_plate,
         source_names=source_names_for(built, placements, order_name, species, enzyme, stamp),
         concentrations=concentrations)
@@ -517,6 +598,17 @@ def echo_transfers(placements: Sequence[Placement], built: Sequence, order_name:
 def vectors_by_label(built: Sequence) -> Dict[str, str]:
     """``{construct label: vector code}``, the mapping ``picklist`` chooses each mix from."""
     return {item.construct.label: item.vector.code for item in built}
+
+
+def enzymes_by_vector(built: Sequence) -> Dict[str, str]:
+    """``{vector code: assembly enzyme}``, straight off the vector table.
+
+    Read from the same ``Vector`` objects ``build`` digested with, so the enzyme in the mix
+    and the enzyme the eBlocks were designed for cannot be different ones. A worksheet holds
+    a table rather than these objects and looks the same fact up in the vector table it
+    loads; both end at ``vectors.yaml``'s ``enzyme:``, which is the only place it is said.
+    """
+    return {item.vector.code: item.vector.enzyme for item in built}
 
 
 def source_plate_name(stamp: str, order_name: str, plate: int, species: str,

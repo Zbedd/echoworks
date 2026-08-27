@@ -48,6 +48,7 @@ about what is LOADED.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence
 
@@ -79,8 +80,12 @@ class EchoPolicy:
     source_plate_type: str
     min_working_ul: float
     max_working_ul: float
-    #: What a mix well still holds when the run ends, on top of ``min_working_ul``. Zero
-    #: would land the last transfer exactly on the survey threshold.
+    #: What a well still holds when the run ends, on top of ``min_working_ul``. Zero would
+    #: land the last transfer exactly on the survey threshold.
+    #:
+    #: **A FLOOR for a mix well, the whole answer for the water well.** The mix carries
+    #: enzyme in 50% glycerol and cannot be drawn as far down as an aqueous fluid, so a mix
+    #: well's headroom is ``mix_headroom_for``; water gets this figure unmodified.
     mix_headroom_ul: float
     #: Which row of the source plate the mix and water wells sit in, and how many of them
     #: may be taken. Config rather than module constants so a lock records them.
@@ -101,10 +106,20 @@ class EchoPolicy:
     #: per code. Unlike a well, a concentration MAY legitimately repeat, so a mapping here
     #: carries none of the risk ``vector_well`` did.
     vector_stock_ng_ul: Any
-    #: Runs expected from one fill, and how much the bench loads each eBlock well. Read
-    #: only by the sufficiency checks -- neither ever changes a transfer volume.
+    #: Runs expected from one fill of the plate. Read only by the sufficiency check.
     intended_runs: int
-    eblock_load_ul: float
+    #: **µL of TE each eBlock is resuspended into. One number, and every use of it.**
+    #:
+    #: It is the concentration term -- a platemap's yield divided by this is the tube's
+    #: ng/µL, which sets every transfer volume on the plate -- AND it is the well's load
+    #: volume, which is what the sufficiency check and the plate map report. Those were two
+    #: separate numbers (a ``--resuspension-ul`` flag and an ``eblock_load_ul`` config key)
+    #: that were never compared, so a plate could be dosed for 25 µL while every check and
+    #: every document said 40, and a 15 µL resuspension -- below ``min_working_ul``, so the
+    #: instrument draws nothing from any eBlock well -- passed every check.
+    #:
+    #: Bounded by the plate when the policy is built, not when the plate is run.
+    resuspension_ul: float
     #: **The mix's fixed components are PROPORTIONAL TO THE REACTION, not constants.** The
     #: worksheet computes buffer as ``B9/10`` and each enzyme as ``(units per uL of reaction
     #: / stock activity) * B9``, all in terms of the reaction volume -- so pinning the three
@@ -118,13 +133,24 @@ class EchoPolicy:
     #: file previously recorded as unresolved: the worksheets' "Units / rxn" column is
     #: **per uL of reaction**, which is why 1.2 there is 2.4 U in a 2 uL reaction.
     buffer_stock_x: float
-    bsai_u_per_ul_rxn: float
+    #: Units of THE ASSEMBLY ENZYME per uL of reaction -- whichever enzyme the backbone
+    #: names. Spelled ``bsai_u_per_ul_rxn`` until the enzyme became a parameter, which was
+    #: a name asserting a fact about every plate that `configs/order/vectors.yaml` already
+    #: contradicted (``MA0001`` is SapI). The unit target is the plate's; the VOLUME that
+    #: delivers it is the tube's, via ``reagents.<enzyme>.u_per_ul``.
+    assembly_u_per_ul_rxn: float
     t4_ligase_u_per_ul_rxn: float
-    #: Recorded, never applied. Glycerol-bearing fluid transfers differently under acoustic
-    #: dispensing than the aqueous calibration assumes, but the worksheet's correction table
-    #: has ambiguous units (``configs/order/echo.yaml``), and a correction applied in the
-    #: wrong unit is a volume error that looks like a volume.
-    mm_glycerol_pct: float
+    #: What fraction of each enzyme stock is glycerol -- 50% for both NEB enzymes. **The
+    #: INPUT to the glycerol correction, where this used to be a pinned ``glycerol_pct``
+    #: that was its output.** The mix's own glycerol content is derived
+    #: (``mix_glycerol_pct``), because the mix volume is ``reaction_ul`` minus the padded
+    #: insert and therefore a property of the plate: the same order at a 15 µL resuspension
+    #: has a 1.477 µL mix and 10.8% glycerol where at 40 µL it has 1.000 µL and 16.0%. The
+    #: pinned 20.0 was correct for the lab worksheet's 0.8 µL mix and for nothing here.
+    enzyme_glycerol_pct: float
+    #: The upper edge of the lab's correction table; ``glycerol_dead_ul`` refuses above it
+    #: rather than extrapolating a fit that turns over at 30.6%.
+    glycerol_table_max_pct: float
     #: Catalogue numbers and stock activities, carried uninterpreted so a substituted lot
     #: shows up in a lock. Only printed, never read by arithmetic.
     #:
@@ -146,14 +172,41 @@ class EchoPolicy:
         refused rather than defaulted because a guessed activity is an enzyme dose nobody
         chose -- and one that every downstream number would report as ordinary.
         """
-        entry = (self.reagents or {}).get(reagent) or {}
+        # Keyed by the name `order.enzymes` and `vectors.yaml` use, which is what lets a
+        # vector's own enzyme find its stock. It was keyed by catalogue name (`bsai_hfv2`)
+        # until 2026-08-27, and that spelling is no longer read -- see `from_mapping` for
+        # why this reader carries no back-compatibility at all.
+        table = dict(self.reagents or {})
+        entry = table.get(reagent) or {}
         value = entry.get("u_per_ul")
         if value is None:
             raise ValueError(
                 f"echo policy has no `reagents.{reagent}.u_per_ul`, so its volume in the "
-                f"master mix cannot be computed. Add the stock activity rather than "
-                f"pinning a volume, which would stop scaling with the reaction.")
+                f"master mix cannot be computed. Add the stock activity to "
+                f"`configs/order/echo.yaml` rather than pinning a volume, which would stop "
+                f"scaling with the reaction.\n"
+                f"If {reagent!r} is an enzyme name, a backbone on this plate is cut with it "
+                f"and no stock is recorded -- which is the refusal working. Dosing it off "
+                f"another enzyme's stock is a mix that cannot cut the DNA it is mixed with, "
+                f"and the plate comes back as no colonies.")
         return float(value)
+
+    def assembly_enzymes(self) -> List[str]:
+        """Every assembly enzyme this config carries a stock activity for.
+
+        The reagents block is keyed by the name ``order.enzymes`` uses, which is the same
+        string ``configs/order/vectors.yaml`` gives a backbone -- so this is the set of
+        enzymes a plate could be dosed for, and a vector naming anything else raises in
+        ``_stock_u_per_ul`` rather than being dosed off somebody else's stock.
+
+        ``t4_ligase`` is in the same block and is not one of these: it is in every mix
+        whatever the backbone is cut with. It is excluded by name rather than by a flag
+        because there is exactly one of it.
+        """
+        from .enzymes import ENZYMES
+
+        return sorted(name for name in (self.reagents or {})
+                      if name in ENZYMES and ENZYMES[name].assembly)
 
     def vector_ng_per_ul(self, code: str) -> float:
         """This backbone's miniprep concentration.
@@ -196,20 +249,114 @@ class EchoPolicy:
         """1x buffer from an n-fold stock: the worksheet's ``=B9/10``."""
         return self.reaction_ul / self.buffer_stock_x
 
-    @property
-    def bsai_ul(self) -> float:
-        return (self.bsai_u_per_ul_rxn / self._stock_u_per_ul("bsai_hfv2")) * self.reaction_ul
+    def assembly_ul(self, enzyme: str) -> float:
+        """Volume of THIS BACKBONE'S assembly enzyme in one reaction's worth of mix.
+
+        **The enzyme is an argument, because it is a property of the vector.**
+        ``configs/order/vectors.yaml`` gives each backbone its own -- ``MA0001`` is SapI
+        today while every other entry is BsaI -- and ``Vector.resolve_enzyme`` is what
+        ``build``, ``assembly``, ``verify`` and ``recode`` actually digest with. This used
+        to be a ``bsai_ul`` property reading a pinned ``bsai_u_per_ul_rxn`` against a pinned
+        ``reagents.bsai_hfv2``, so every mix on the plate was dosed BsaI whatever its
+        backbone was cut with. ``mix_plan`` already splits the mix per backbone, so the
+        grain was right and only the lookup was wrong: a SapI reaction got an enzyme that
+        cannot cut its vector, no colonies, and nothing said so.
+
+        The UNIT TARGET is one number for the plate and the VOLUME is not: units per uL of
+        reaction is what the reaction wants, and how many uL deliver it is a property of
+        the tube on the shelf.
+        """
+        return (self.assembly_u_per_ul_rxn
+                / self._stock_u_per_ul(enzyme)) * self.reaction_ul
+
+    def assembly_product(self, enzyme: str) -> str:
+        """What to write on a bench document for this enzyme -- ``BsaI`` -> ``BsaI-HFv2``.
+
+        The catalogue name and the enzyme name are different strings and only one of them
+        joins to a vector table. ``reagents.<enzyme>.product`` carries the first; the key
+        is the second.
+        """
+        entry = (self.reagents or {}).get(enzyme) or {}
+        return str(entry.get("product") or enzyme)
 
     @property
     def t4_ligase_ul(self) -> float:
         return (self.t4_ligase_u_per_ul_rxn
                 / self._stock_u_per_ul("t4_ligase")) * self.reaction_ul
 
-    @property
-    def mm_fixed_ul(self) -> float:
-        """Buffer + BsaI + ligase. Derived, and kept out of ``to_params``: a sum emitted
-        beside its own parts is a fourth number that can disagree with them."""
-        return self.buffer_ul + self.bsai_ul + self.t4_ligase_ul
+    def mix_glycerol_pct(self, mix_ul: float, enzyme: str) -> float:
+        """How much of one reaction's worth of mix is glycerol, as a percentage.
+
+        The lab worksheet's ``D21 = 50*SUM(C18:C19)/SUM(C15:C19)`` -- the enzyme stocks are
+        the only glycerol in the pot, so it is their volume times their glycerol fraction,
+        over the mix. Buffer, vector and water are aqueous.
+
+        **Derived, because the mix volume is a property of the plate.** ``mm_nl`` draws the
+        mix as ``reaction_ul`` minus the padded insert, so it moves with the eBlock
+        concentrations: this order at a 40 uL resuspension gives a 1.000 uL mix at 16.0%,
+        and at 15 uL a 1.477 uL mix at 10.8%. A pinned percentage -- which is what
+        ``glycerol_pct: 20.0`` was -- describes one plate and is silently wrong about the
+        next one.
+        """
+        if mix_ul <= 0:
+            raise ValueError(f"a mix of {mix_ul} uL has no composition")
+        return (self.enzyme_glycerol_pct
+                * (self.assembly_ul(enzyme) + self.t4_ligase_ul) / mix_ul)
+
+    def glycerol_dead_ul(self, mix_ul: float, enzyme: str) -> float:
+        """Extra uL a glycerol-bearing mix well cannot give up, on top of ``min_working_ul``.
+
+        The lab worksheet's ``D25 = 0.49*g - 0.008*g^2``, which its ``D12`` adds to the
+        well's dead volume:
+
+            D12 = (20 + D25) * ROUNDUP(used / (65 - 20 - D25), 0) + used
+
+        **uL, per mix well, and it never touches a transfer volume.** It says how much more
+        mix has to be in the well for the last draw out of it to still be reachable; the
+        droplets themselves are unchanged. That is what settles the units question this
+        module used to record as open -- the correction table is uL, not percent, and the
+        workbook does consult it.
+
+        The fit turns over at ``g = 0.49/0.016 = 30.6%`` and then declines, which is an
+        artefact of fitting a quadratic to a table that stops at 27.5%. Extrapolating past
+        it would return a SMALLER correction for a MORE viscous mix, so it refuses instead:
+        a mix that glycerol-rich is outside anything the lab has measured.
+        """
+        g = self.mix_glycerol_pct(mix_ul, enzyme)
+        if g > self.glycerol_table_max_pct:
+            raise ValueError(
+                f"a {mix_ul:.3f} uL mix is {g:.1f}% glycerol, past the "
+                f"{self.glycerol_table_max_pct:g}% edge of the lab's correction table -- "
+                f"and the fit turns over at 30.6%, so extrapolating would hand back a "
+                f"smaller dead volume for a thicker fluid. The mix is small because the "
+                f"padded insert is large; concentrate the eBlock stocks or raise "
+                f"`reaction_ul`.")
+        return 0.49 * g - 0.008 * g * g
+
+    def mix_headroom_for(self, mix_ul: float, enzyme: str) -> float:
+        """A MIX well's headroom: the configured floor or the glycerol term, whichever is larger.
+
+        Two different reasons to leave fluid behind, and the well has to satisfy both.
+        ``mix_headroom_ul`` is a margin somebody chose -- it absorbs pipetting error in
+        making the mix and keeps the last transfer off the survey threshold. The glycerol
+        term is what the fluid imposes. Taking the max rather than the sum is deliberate:
+        they are the same fluid in the same well, not two volumes stacked.
+
+        **The water well does not get this**, and calling it ``mix_`` is what says so.
+        Water is aqueous; a correction for the enzymes' glycerol applied to it would strand
+        reagent for no reason.
+        """
+        return max(self.mix_headroom_ul, self.glycerol_dead_ul(mix_ul, enzyme))
+
+    def mm_fixed_ul(self, enzyme: str) -> float:
+        """Buffer + assembly enzyme + ligase, for a mix serving a backbone cut with
+        ``enzyme``. Derived, and kept out of ``to_params``: a sum emitted beside its own
+        parts is a fourth number that can disagree with them.
+
+        A method rather than a property since the enzyme entered: two backbones on one
+        plate may be cut with two different enzymes whose stocks differ in activity, so
+        this is per mix well and not per plate."""
+        return self.buffer_ul + self.assembly_ul(enzyme) + self.t4_ligase_ul
 
     @classmethod
     def from_mapping(cls, entry: Mapping[str, Any]) -> "EchoPolicy":
@@ -242,26 +389,75 @@ class EchoPolicy:
                                 if isinstance(dosing["vector_stock_ng_ul"], Mapping)
                                 else float(dosing["vector_stock_ng_ul"])),
             intended_runs=int(dosing["intended_runs"]),
-            eblock_load_ul=float(dosing["eblock_load_ul"]),
+            resuspension_ul=float(dosing["resuspension_ul"]),
             buffer_stock_x=float(mix["buffer_stock_x"]),
-            bsai_u_per_ul_rxn=float(mix["bsai_u_per_ul_rxn"]),
+            assembly_u_per_ul_rxn=float(mix["assembly_u_per_ul_rxn"]),
             t4_ligase_u_per_ul_rxn=float(mix["t4_ligase_u_per_ul_rxn"]),
-            mm_glycerol_pct=float(mix["glycerol_pct"]),
+            enzyme_glycerol_pct=float(mix["enzyme_glycerol_pct"]),
+            glycerol_table_max_pct=float(mix["glycerol_table_max_pct"]),
             reagents=dict(entry.get("reagents") or {}),
         )
-        # A `cycling:` block in `entry` is READ AND DROPPED, not refused. Every lock written
-        # before the incubation moved out of the config carries one, and every one of those
-        # orders is still re-emitted from its own lock; refusing would mean a placed plate
-        # could no longer have a worksheet built for it. It does not reach `to_params`, so
-        # it never propagates into a new lock.
+        # **THIS READER HAS NO BACK-COMPATIBILITY, AND THAT IS A DECISION RATHER THAN AN
+        # OVERSIGHT.** It briefly read four older spellings -- `eblock_load_ul`,
+        # `bsai_u_per_ul_rxn`, an absent `enzyme_glycerol_pct`/`glycerol_table_max_pct`, and
+        # a `cycling:` block it dropped. All four existed to let an order's OWN `echo` block
+        # be read back, and that path is gone (`order.worksheet._emit`): the constants that
+        # dose a plate are the ones in force when it is pipetted, so a policy is always
+        # supplied and never recovered from the order. With nothing reading an old block,
+        # tolerating its spellings was tolerance for a file this code no longer opens.
+        #
+        # `order.plates.PlateLayout` still accepts its three retired keys and MUST, which is
+        # the contrast worth keeping in view: `OAP_r09_order`'s lock carries
+        # `insert_volume_nl`, `vector_volume_nl` and `vector_well` to this day, and that lock
+        # IS still read on every re-emission. Compatibility is kept where a live order needs
+        # it and dropped where nothing does -- not as a blanket policy in either direction.
         if policy.droplet_nl <= 0:
             raise ValueError("echo policy `droplet_nl` must be positive")
         if policy.buffer_stock_x <= 0:
             raise ValueError("echo policy `buffer_stock_x` must be positive")
-        if policy.mm_fixed_ul >= policy.reaction_ul:
+        # Per assembly enzyme, because `mm_fixed_ul` is: two backbones on one plate may be
+        # cut with two enzymes whose stocks differ in activity. Checked over every enzyme
+        # this config can price rather than over the plate's, which is not known here.
+        for enzyme in policy.assembly_enzymes():
+            fixed = policy.mm_fixed_ul(enzyme)
+            if fixed >= policy.reaction_ul:
+                raise ValueError(
+                    f"buffer and enzymes total {fixed:.3f} uL for a {enzyme} reaction, "
+                    f"before the vector, which does not fit in a {policy.reaction_ul} uL "
+                    f"reaction")
+        # **The resuspension volume is bounded by the plate, HERE**, in front of whoever is
+        # preparing the run -- not at the instrument, and not by a downstream refusal that
+        # blames something else.
+        #
+        # ONLY THE IRREDUCIBLE BOUNDS ARE HERE, and that is the point of this shape. Above
+        # `max_working_ul` the well is overfilled -- how another group lost a run to 66 uL
+        # of TE. At or under `min_working_ul` the ECHO surveys every eBlock well as empty
+        # and the whole plate dispenses nothing. Neither depends on what is on the plate,
+        # so both belong to the constants.
+        #
+        # **What is NOT here is the run-count floor**, and it used to be: a pinned
+        # `min_resuspension_ul: 30`. That was a chosen number standing in for a derivable
+        # one -- what a plate must hold is `min_working_ul + intended_runs * the worst
+        # well's draw per run`, and the draw is a property of the plate, not of this file.
+        # `verify_picklist` already computes exactly that against the emitted rows, per
+        # well, which is both earlier than the bench and later than this. A constant here
+        # could only ever be a guess at the answer that check already knows.
+        if not (policy.min_working_ul < policy.resuspension_ul <= policy.max_working_ul):
             raise ValueError(
-                f"buffer and enzymes total {policy.mm_fixed_ul:.3f} uL before the vector, "
-                f"which does not fit in a {policy.reaction_ul} uL reaction")
+                f"`dosing.resuspension_ul` is {policy.resuspension_ul:g} uL and a "
+                f"{policy.source_plate_type} well holds fluid it can reach only above "
+                f"{policy.min_working_ul:g} uL and only up to {policy.max_working_ul:g} uL. "
+                f"At or below the floor nothing dispenses at all; above the ceiling the "
+                f"well is overfilled. This number is the tube's concentration as well as "
+                f"its load volume, so it is pinned in `configs/order/echo.yaml` rather than "
+                f"typed per run: if this plate really wants a different volume, that is a "
+                f"change to make there deliberately. Whether it is enough for "
+                f"{policy.intended_runs} run(s) is decided per well by `verify_picklist`, "
+                f"against the draws this plate actually asks for.")
+        if policy.intended_runs < 1:
+            raise ValueError(
+                f"`dosing.intended_runs` is {policy.intended_runs} and a plate that is "
+                f"never run needs no picklist")
         return policy
 
     def to_params(self) -> Dict[str, Any]:
@@ -292,11 +488,12 @@ class EchoPolicy:
                                               if isinstance(self.vector_stock_ng_ul, Mapping)
                                               else self.vector_stock_ng_ul),
                        "intended_runs": self.intended_runs,
-                       "eblock_load_ul": self.eblock_load_ul},
+                       "resuspension_ul": self.resuspension_ul},
             "master_mix": {"buffer_stock_x": self.buffer_stock_x,
-                           "bsai_u_per_ul_rxn": self.bsai_u_per_ul_rxn,
+                           "assembly_u_per_ul_rxn": self.assembly_u_per_ul_rxn,
                            "t4_ligase_u_per_ul_rxn": self.t4_ligase_u_per_ul_rxn,
-                           "glycerol_pct": self.mm_glycerol_pct},
+                           "enzyme_glycerol_pct": self.enzyme_glycerol_pct,
+                           "glycerol_table_max_pct": self.glycerol_table_max_pct},
             "reagents": dict(self.reagents),
         }
 
@@ -477,7 +674,8 @@ def pad_nl(insert_nl: float, target_nl: float) -> float:
 
 
 def master_mix_recipe(policy: EchoPolicy, mix_nl: float, vector_bp: int,
-                      vector_ng_per_ul: float, reactions: int) -> Dict[str, float]:
+                      vector_ng_per_ul: float, reactions: int,
+                      enzyme: str) -> Dict[str, float]:
     """What to pipette for one backbone's mix, and how much of it to load.
 
     ``mix_nl`` is passed rather than read off the policy because **the mix volume is a
@@ -495,14 +693,17 @@ def master_mix_recipe(policy: EchoPolicy, mix_nl: float, vector_bp: int,
     be surveyed as empty. That is the number the second-run budget is computed from.
     """
     mix_ul = mix_nl / 1000.0
+    fixed = policy.mm_fixed_ul(enzyme)
     per_rxn_vector = policy.vector_ul(vector_bp, vector_ng_per_ul)
-    water = mix_ul - policy.mm_fixed_ul - per_rxn_vector
+    water = mix_ul - fixed - per_rxn_vector
     if water < 0:
         raise ValueError(
             f"a backbone at {vector_ng_per_ul} ng/uL needs {per_rxn_vector:.3f} uL to "
             f"deliver {policy.vector_fmol} fmol, which does not fit in the "
-            f"{mix_ul - policy.mm_fixed_ul:.3f} uL left in a {mix_ul:.3f} uL mix. "
-            f"Concentrate the miniprep, or raise the reaction volume.")
+            f"{mix_ul - fixed:.3f} uL left in a {mix_ul:.3f} uL mix.\n"
+            f"The mix is `reaction_ul` minus the plate's LARGEST insert, so it is small "
+            f"when some tube on the plate is dilute -- concentrate the eBlock stocks or the "
+            f"miniprep, or raise `reaction_ul`.")
     used = mix_ul * reactions
     load = used + policy.min_working_ul
     if load > policy.max_working_ul:
@@ -511,8 +712,8 @@ def master_mix_recipe(policy: EchoPolicy, mix_nl: float, vector_bp: int,
             f"{policy.min_working_ul} uL the plate cannot reach is {load:.1f} uL against a "
             f"{policy.max_working_ul} uL well. Split this mix across wells.")
     return {"vector_ul": per_rxn_vector, "water_ul": water, "buffer_ul": policy.buffer_ul,
-            "bsai_ul": policy.bsai_ul, "t4_ligase_ul": policy.t4_ligase_ul,
-            "used_ul": used, "load_ul": load}
+            "assembly_ul": policy.assembly_ul(enzyme), "enzyme": enzyme,
+            "t4_ligase_ul": policy.t4_ligase_ul, "used_ul": used, "load_ul": load}
 
 
 class SourceWell(NamedTuple):
@@ -554,6 +755,12 @@ class MixWell:
     #: The plate this reagent is loaded onto. Reagents are hand-loaded into the reagent row
     #: of a SOURCE plate, so a plate whose eBlocks feed reactions needs its own.
     plate: str = ""
+    #: The assembly enzyme this mix carries -- ``""`` for water. **Carried on the well, not
+    #: looked up again downstream**: the enzyme is a property of the backbone
+    #: (``configs/order/vectors.yaml``) and this well already knows its backbone, so the
+    #: recipe and the instructions read it off the plan rather than re-deriving it. Two
+    #: derivations of one fact is what this package keeps finding.
+    enzyme: str = ""
 
     @property
     def is_water(self) -> bool:
@@ -583,8 +790,10 @@ class MixPlan:
 
 
 def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mapping[str, float],
-             policy: EchoPolicy, taken: Sequence[SourceWell] = (),
-             plate_of: Optional[Mapping[str, str]] = None) -> MixPlan:
+             policy: EchoPolicy, enzyme_by_vector: Mapping[str, str],
+             taken: Sequence[SourceWell] = (),
+             plate_of: Optional[Mapping[str, str]] = None,
+             overwrite_reagent_wells: bool = False) -> MixPlan:
     """Lay out the reagent wells, splitting a backbone's mix across as many as it needs.
 
     **A well that would be asked to hold more than ``max_working_ul`` is split, not
@@ -609,13 +818,43 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
     mix into one destination well in one pass, so a mix on a plate the run is not addressing
     is a reaction with no enzyme. Omitting it puts everything on one unnamed plate, which is
     what an order-time feasibility check has.
+
+    **``taken`` is every well that holds something, not every well that holds something of
+    OURS.** It used to be the second, which is not a distinction the reagent row can afford
+    to get wrong: a delivered plate is SHARED, and on the r09 shipment 272 of its tubes were
+    on it against our 83. All 272 are read and joined against, and then only ours reached
+    this function -- so a well in the reagent row holding another lab's eBlock was invisible,
+    and the instructions would have had somebody pipette master mix into it. Verified
+    reachable 2026-08-27 by putting a foreign tube in P1: every check passed.
+
+    An occupied well is **stepped over**, not refused. The row is walked from column 1 and
+    the first free well wins, so the layout is the bottom row filling left to right and a
+    neighbour's tubes just shift it along. Refusal is for running out of row.
+
+    ``overwrite_reagent_wells`` uses occupied wells anyway, and is for the one case the
+    check cannot see: a plate somebody has already run, whose platemap still lists tubes
+    that are spent. It is a thing a person types, and it reaches the lock.
     """
-    capacity = policy.max_working_ul - policy.min_working_ul - policy.mix_headroom_ul
-    if capacity <= 0:
-        raise ValueError(
-            f"a {policy.max_working_ul} uL well cannot hold {policy.min_working_ul} uL of "
-            f"dead volume plus {policy.mix_headroom_ul} uL of headroom and still dispense "
-            f"anything. Lower `mix_headroom_ul` or use a larger source plate.")
+    # Glycerol-aware, and only for the MIX wells: the mix cannot be drawn as far down as an
+    # aqueous fluid, so the volume a well must be left holding is the larger of the
+    # configured floor and what the fluid imposes. The water well below uses the floor.
+    #
+    # **PER BACKBONE, because the enzyme is.** Two backbones cut with two enzymes whose
+    # stocks differ in activity take different enzyme volumes into the same mix volume, so
+    # they are different percentages of glycerol and strand different amounts. One figure
+    # for the plate was only ever right while every plate had one enzyme.
+    def headroom_for(code: str) -> float:
+        return policy.mix_headroom_for(mix_nl / 1000.0, _enzyme_of(enzyme_by_vector, code))
+
+    def capacity_for(code: str) -> float:
+        room = policy.max_working_ul - policy.min_working_ul - headroom_for(code)
+        if room <= 0:
+            raise ValueError(
+                f"a {policy.max_working_ul} uL well cannot hold {policy.min_working_ul} uL "
+                f"of dead volume plus {headroom_for(code):.2f} uL of headroom for {code} "
+                f"and still dispense anything. Lower `mix_headroom_ul` or use a larger "
+                f"source plate.")
+        return room
 
     plate_of = dict(plate_of or {})
     # Over the union, not just the labels with a backbone: the water well is sized from what
@@ -630,19 +869,37 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
     assignment: Dict[str, SourceWell] = {}
     water_for: Dict[str, SourceWell] = {}
 
+    occupied = set(taken)
+    skipped: Dict[str, List[str]] = {}
+
     for plate in sorted(on_plate):
         index = 0
 
         def next_well(plate=plate) -> SourceWell:
+            """The next FREE well of the reagent row, walking from column 1.
+
+            First-fit rather than a fixed offset, because what is free is a property of the
+            delivered plate and not of the order. A neighbour's tube in P1 moves the mix to
+            P2; it does not silently share the well with them.
+            """
             nonlocal index
-            index += 1
-            if index > policy.max_reagent_wells:
-                raise ValueError(
-                    f"the reagent row {policy.reagent_row} on "
-                    f"{plate or 'the source plate'} is allowed "
-                    f"{policy.max_reagent_wells} wells and this plate needs more. Raise "
-                    f"`max_reagent_wells`, lower `mix_headroom_ul`, or split the order.")
-            return SourceWell(plate, f"{policy.reagent_row}{index}")
+            while True:
+                index += 1
+                if index > policy.max_reagent_wells:
+                    raise ValueError(
+                        f"the reagent row {policy.reagent_row} on "
+                        f"{plate or 'the source plate'} is walked to column "
+                        f"{policy.max_reagent_wells} and ran out of free wells"
+                        + (f" ({len(skipped.get(plate, []))} of them already hold tubes: "
+                           f"{', '.join(skipped.get(plate, [])[:6])})" if skipped.get(plate)
+                           else "")
+                        + ". Raise `max_reagent_wells`, lower `mix_headroom_ul`, split the "
+                          "order, or pass `--overwrite-reagent-wells` if those tubes are "
+                          "spent.")
+                at = SourceWell(plate, f"{policy.reagent_row}{index}")
+                if at not in occupied or overwrite_reagent_wells:
+                    return at
+                skipped.setdefault(plate, []).append(at.well)
 
         by_vector: Dict[str, List[str]] = {}
         for label in on_plate[plate]:
@@ -651,7 +908,8 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
 
         for code in sorted(by_vector):
             labels = sorted(by_vector[code])
-            needed = _ceil_div(len(labels) * mix_nl / 1000.0, capacity)
+            enzyme = _enzyme_of(enzyme_by_vector, code)
+            needed = _ceil_div(len(labels) * mix_nl / 1000.0, capacity_for(code))
             needed = max(1, min(needed, len(labels)))
             # Contiguous blocks rather than round-robin: a person loading a plate reads a
             # cloning-instructions table, and "these twelve constructs, that well" is a block.
@@ -661,9 +919,9 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
                 at = next_well()
                 draw = len(chunk) * mix_nl / 1000.0
                 wells.append(MixWell(
-                    well=at.well, plate=at.plate, vector=code, reactions=len(chunk),
-                    draw_ul=draw,
-                    load_ul=policy.min_working_ul + policy.mix_headroom_ul + draw))
+                    well=at.well, plate=at.plate, vector=code, enzyme=enzyme,
+                    reactions=len(chunk), draw_ul=draw,
+                    load_ul=policy.min_working_ul + headroom_for(code) + draw))
                 for label in chunk:
                     assignment[label] = at
 
@@ -675,17 +933,23 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
         if water_draw <= 0:
             continue
         at = next_well()
+        # `mix_headroom_ul`, NOT `mix_headroom`: the water well is water, and the glycerol
+        # term above is about the enzymes' fluid, not about a reagent row.
         wells.append(MixWell(well=at.well, plate=at.plate, vector="",
                              reactions=sum(1 for v in pads if v > 0),
                              draw_ul=water_draw,
-                             load_ul=policy.min_working_ul + policy.mix_headroom_ul + water_draw))
+                             load_ul=policy.min_working_ul + policy.mix_headroom_ul
+                             + water_draw))
         water_for[plate] = at
 
-    clash = sorted(str(w) for w in {w.at for w in wells} & set(taken))
-    if clash:
+    clash = sorted(str(w) for w in {w.at for w in wells} & occupied)
+    if clash and not overwrite_reagent_wells:
+        # Unreachable while `next_well` steps over occupied wells, which is when an
+        # assertion is cheapest: the thing it guards is somebody pipetting master mix onto
+        # another lab's DNA, and every other check here reasons about volumes.
         raise ValueError(
-            f"reagent well(s) {clash} already hold an eBlock. The reagents share the "
-            f"synthesised plate; split the order across two source plates.")
+            f"reagent well(s) {clash} are already occupied on the delivered plate and were "
+            f"assigned anyway. This is a bug in `mix_plan`, not a bad plate.")
     for entry in wells:
         if entry.load_ul > policy.max_working_ul:
             raise ValueError(
@@ -696,9 +960,25 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
                    water_well_for=water_for)
 
 
-def _ceil_div(value: float, by: float) -> int:
-    import math
+def _enzyme_of(enzyme_by_vector: Mapping[str, str], code: str) -> str:
+    """Which enzyme a backbone is cut with, or refuse.
 
+    Never a fallback. The whole defect this replaces was a plate-wide BsaI standing in for
+    whatever the vector actually named, so a default here would restore it wearing a
+    different spelling -- and the symptom is a mix that cannot cut the DNA it is mixed
+    with, which reads at the bench as a ligation that did not work.
+    """
+    enzyme = str(enzyme_by_vector.get(code) or "")
+    if not enzyme:
+        raise ValueError(
+            f"nothing says which assembly enzyme backbone {code!r} is cut with, and the "
+            f"mix for it cannot be dosed without one. It is `enzyme:` on that vector in "
+            f"`configs/order/vectors.yaml`; pass it through rather than assuming, because "
+            f"the assumption is a mix that cannot cut its own insert.")
+    return enzyme
+
+
+def _ceil_div(value: float, by: float) -> int:
     return max(1, int(math.ceil(value / by)))
 
 
@@ -706,7 +986,7 @@ def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
                     fragments_per_label: Mapping[str, int],
                     destinations_by_label: Mapping[str, str], policy: EchoPolicy, *,
                     source_plate: str, source_well: str, destination_well: str,
-                    transfer_volume: str, eblock_load_ul: float) -> None:
+                    transfer_volume: str) -> None:
     """Everything checkable about a finished picklist, before anybody pipettes from it.
 
     These run on the EMITTED ROWS, not on the arithmetic that produced them. That is the
@@ -803,19 +1083,74 @@ def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
             # and headroom; the mix is made fresh because it carries enzyme, so a second
             # run means making it again rather than drawing it down twice. The asymmetry
             # is the intent, and stating it here is what stops it reading as an oversight.
-            usable = entry.load_ul - policy.min_working_ul
+            #
+            # **THE HEADROOM IS SUBTRACTED, AND RECOMPUTED HERE RATHER THAN READ OFF THE
+            # PLAN.** Both halves matter and the check is worthless without either.
+            #
+            # Not subtracting it made this branch VACUOUS: `mix_plan` sets
+            # `load_ul = min_working + headroom + draw`, so `load - min_working` is
+            # `headroom + draw` and `draw > headroom + draw` is false for every plate that
+            # can be built. It could not have caught the flat `mix_headroom_ul: 5` standing
+            # in for the 5.79 uL a 16.0%-glycerol mix actually needs -- the defect that put
+            # 0.79 uL of every r09 mix well out of reach, most of a reaction on the two
+            # small ones.
+            #
+            # And recomputed, because the point is to disagree with the planner. Reading
+            # `entry`'s own headroom back would compare `mix_plan` against itself and pass
+            # whatever it used; deriving it from the policy and this well's own per-reaction
+            # mix volume is a second opinion, which is the only kind of check worth running
+            # on emitted rows. A mix well loaded against a stale headroom now fails here.
+            #
+            # Water is aqueous and takes the configured floor: `draw_ul / reactions` is a
+            # mix volume for a mix well (`len(chunk) * mix_nl` over `len(chunk)`, so splits
+            # give the same answer as an unsplit well) and a MEAN PAD for the water well,
+            # which is not a fluid volume and must never reach `mix_headroom_for`.
+            headroom = (policy.mix_headroom_ul if entry.is_water
+                        else policy.mix_headroom_for(entry.draw_ul / entry.reactions,
+                                                     entry.enzyme))
+            usable = entry.load_ul - policy.min_working_ul - headroom
             if per_run > usable + 1e-9:
                 problems.append(
                     f"reagent well {well} is loaded to {entry.load_ul:.1f} uL, of which "
-                    f"{usable:.1f} uL sits above the {policy.min_working_ul:g} uL the "
-                    f"plate cannot reach, and the picklist draws {per_run:.1f} uL from it")
+                    f"{policy.min_working_ul:g} uL cannot be reached and {headroom:.2f} uL "
+                    f"is the headroom it must finish holding, leaving {usable:.2f} uL "
+                    f"drawable -- and the picklist draws {per_run:.2f} uL from it")
             continue
+        # `policy.resuspension_ul` and NOT a parameter. It was a parameter, and the caller
+        # passed `policy.eblock_load_ul` -- a config key that meant the load volume while a
+        # driver flag independently meant the resuspension volume and set every transfer
+        # above. One number now, so this compares the plate against itself.
+        # **THIS is the run-count floor, and it is derived rather than pinned.** What a
+        # tube must hold is the dead volume the plate cannot reach plus what the run
+        # actually draws out of it, times the number of runs -- and the draw is a property
+        # of this plate, known only here. `echo.yaml` carried a `min_resuspension_ul: 30`
+        # for a while, which was a guess at this answer written down in the one place that
+        # cannot see the draws.
         needed = policy.min_working_ul + per_run * policy.intended_runs
-        if needed > eblock_load_ul:
+        if needed > policy.resuspension_ul:
             problems.append(
                 f"eBlock well {well} draws {per_run:.3f} uL/run, so "
-                f"{policy.intended_runs} runs need {needed:.1f} uL loaded and the plate "
-                f"is filled to {eblock_load_ul:.1f} uL")
+                f"{policy.intended_runs} run(s) need {needed:.1f} uL in the tube "
+                f"({policy.min_working_ul:g} uL the plate cannot reach + "
+                f"{per_run * policy.intended_runs:.1f} uL drawn) and "
+                f"`dosing.resuspension_ul` is {policy.resuspension_ul:.1f} uL. "
+                # **THE REMEDY IS ONLY OFFERED WHERE THE PLATE CAN TAKE IT.** Above
+                # `max_working_ul` the well is overfilled, and `EchoPolicy.from_mapping`
+                # refuses that volume at construction -- so "resuspend into 68 uL" on a 65 uL
+                # plate is advice that cannot be followed, and following it as far as it goes
+                # is 66 uL of TE into a 65 uL well, the failure that cost another group a
+                # run. A refusal that names an impossible fix reads as a fix.
+                #
+                # ROUNDED UP where it IS offered. `:.0f` rounds to nearest, so a well needing
+                # 24.5 was told to resuspend into 24 -- a volume that fails this same check on
+                # the next run. A remedy that does not remedy is worse than no number.
+                + (f"Resuspend into at least {math.ceil(needed)} uL, or lower "
+                   f"`dosing.intended_runs`"
+                   if math.ceil(needed) <= policy.max_working_ul else
+                   f"No resuspension volume fixes this: {math.ceil(needed)} uL is more than "
+                   f"the {policy.max_working_ul:g} uL a {policy.source_plate_type} well "
+                   f"holds. Lower `dosing.intended_runs`, or dose less per run -- this well "
+                   f"is drawn hard because its eBlock is dilute or its fragment is long"))
 
     if problems:
         raise ValueError("the picklist does not verify:\n  " + "\n  ".join(problems[:20]))
