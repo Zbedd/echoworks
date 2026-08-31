@@ -50,7 +50,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 # The mix sits on the SAME source plate as the eBlocks, in the row `EchoPolicy.reagent_row`
 # names, and its transfers are rows of the SAME picklist.
@@ -787,6 +787,135 @@ class MixPlan:
             if entry.at == at:
                 return entry
         raise KeyError(at)
+
+
+@dataclass(frozen=True)
+class RecipeRow:
+    """One reagent well's recipe, at the volume that well is actually loaded to.
+
+    **The one derivation of what goes into a mix well, because there are now two renderers
+    of it** -- ``write._mix_recipe_section``'s table in the cloning instructions and the
+    recipe column of ``figure.write_echo_summary``. Two renderings computing their own
+    volumes is precisely this package's characteristic failure: both would be well formed,
+    both would be plausible, and a person at the bench reading the picture while another
+    reads the markdown would pipette two different mixes. So the arithmetic happens once
+    here, ``worksheet.emit`` calls it once, and both renderers are handed the same list.
+
+    Every volume is **already scaled to ``load_ul``** -- see ``recipe_rows`` -- so a row is
+    read as "put this much of each of these into this well", with nothing left to multiply.
+
+    ``water_ul`` and the rest are ``None`` for the water well (it holds water and needs no
+    recipe) and for a backbone with no pinned map, which is a different thing and is what
+    ``unpinned`` distinguishes: a row of ``None`` that reads as "nothing to load" would be
+    a well the bench leaves empty.
+    """
+
+    at: SourceWell
+    #: ``""`` for the water well.
+    vector: str
+    #: ``""`` for the water well. The assembly enzyme this backbone is cut with.
+    enzyme: str
+    reactions: int
+    load_ul: float
+    vector_bp: Optional[int] = None
+    vector_ng_ul: Optional[float] = None
+    water_ul: Optional[float] = None
+    buffer_ul: Optional[float] = None
+    vector_ul: Optional[float] = None
+    assembly_ul: Optional[float] = None
+    t4_ligase_ul: Optional[float] = None
+    #: What to write on a bench document for ``enzyme`` -- ``BsaI`` -> ``NEB BsaI-HFv2``.
+    assembly_product: str = ""
+    buffer_stock_x: float = 0.0
+
+    @property
+    def is_water(self) -> bool:
+        return not self.vector
+
+    @property
+    def unpinned(self) -> bool:
+        """A backbone whose length is not pinned, so its vector/water split is unknown."""
+        return not self.is_water and self.vector_bp is None
+
+    def contents(self) -> str:
+        """What the well holds, one phrase. The identity a bench label carries."""
+        if self.is_water:
+            return "water"
+        if self.unpinned:
+            return self.vector
+        return f"{self.vector} ({self.vector_bp} bp at {self.vector_ng_ul:g} ng/µL)"
+
+    def components(self) -> List[Tuple[str, str, str]]:
+        """``(column, what it is, µL)`` for each thing pipetted, in one fixed order.
+
+        **The renderers share the formatting as well as the numbers.** Rounding is a
+        choice, and the same volume printed to one decimal in the markdown and to two on
+        the figure is a disagreement a reader has no way to resolve -- so the strings are
+        made here and both sides print them verbatim. ``column`` is the stable key a table
+        header is written against; ``what`` is the row-specific name (the backbone's code,
+        the enzyme's catalogue product) that a label needs and a column header cannot
+        carry.
+
+        ``—`` is "this well needs none of it", ``?`` is "nobody can say", and they are
+        different: the first is the water well, the second an unpinned backbone.
+        """
+        if self.is_water:
+            return [(key, what, "—") for key, what in
+                    (("water", "water"), ("buffer", f"{self.buffer_stock_x:g}x buffer"),
+                     ("vector", "vector"), ("enzyme", "enzyme"), ("ligase", "T4 ligase"))]
+        names = (("water", "water", self.water_ul),
+                 ("buffer", f"{self.buffer_stock_x:g}x buffer", self.buffer_ul),
+                 ("vector", self.vector, self.vector_ul),
+                 ("enzyme", self.assembly_product, self.assembly_ul),
+                 ("ligase", "T4 ligase", self.t4_ligase_ul))
+        return [(key, what, "?" if volume is None else f"{volume:.1f}")
+                for key, what, volume in names]
+
+
+def recipe_rows(policy: EchoPolicy, plan: MixPlan, mix_nl: float,
+                vector_bp: Mapping[str, Optional[int]]) -> List[RecipeRow]:
+    """What to pipette into every reagent well on the plate, one row per well.
+
+    **Scaled to the MIX PLAN's ``load_ul``, not to the recipe's own.** They are two answers
+    to one question and differ by ``mix_headroom_ul``: ``master_mix_recipe`` adds only the
+    dead volume the plate cannot reach, while ``mix_plan`` adds the headroom on top so the
+    well does not finish the run sitting on the survey threshold. The picklist, ``wells.md``
+    and both plate maps all use the plan's, so a recipe printed at the recipe's own figure
+    makes a mix that ends at exactly ``min_working_ul`` and the last transfers out of it can
+    be skipped. Measured on r09 shipment 1: 25.8 against 30.8 µL.
+
+    ``vector_bp`` maps a backbone code to its pinned length, or to ``None`` where the repo
+    pins no map for it. That is reported in place (``RecipeRow.unpinned``) rather than
+    dropped, because a missing row reads as a well that needs nothing loaded into it.
+    """
+    rows: List[RecipeRow] = []
+    for entry in plan.wells:
+        common = dict(at=entry.at, vector=entry.vector, enzyme=entry.enzyme,
+                      reactions=entry.reactions, load_ul=entry.load_ul,
+                      buffer_stock_x=policy.buffer_stock_x)
+        if entry.is_water:
+            rows.append(RecipeRow(**common))
+            continue
+        length = vector_bp.get(entry.vector)
+        if not length:
+            rows.append(RecipeRow(**common,
+                                  assembly_product=policy.assembly_product(entry.enzyme)))
+            continue
+        ng_ul = policy.vector_ng_per_ul(entry.vector)
+        recipe = master_mix_recipe(policy, mix_nl, int(length), ng_ul,
+                                   entry.reactions, entry.enzyme)
+        # The recipe is per `mix_nl`-worth of mix; the well is loaded to `load_ul`. Scaling
+        # every component by the same factor is what makes the row make the volume its own
+        # load column names.
+        scale = entry.load_ul / (mix_nl / 1000.0)
+        rows.append(RecipeRow(
+            **common, vector_bp=int(length), vector_ng_ul=ng_ul,
+            water_ul=recipe["water_ul"] * scale, buffer_ul=recipe["buffer_ul"] * scale,
+            vector_ul=recipe["vector_ul"] * scale,
+            assembly_ul=recipe["assembly_ul"] * scale,
+            t4_ligase_ul=recipe["t4_ligase_ul"] * scale,
+            assembly_product=policy.assembly_product(entry.enzyme)))
+    return rows
 
 
 def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mapping[str, float],
