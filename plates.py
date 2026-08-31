@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import echo as echo_mod
+from . import naming
 from .echo import EchoPolicy
 
 #: Rows and columns per format. Row-major fill (A1, A2, ... A12, B1) matches what the
@@ -176,7 +177,7 @@ class Placement:
     """One synthesised fragment in one source well.
 
     ``plate`` is an INDEX -- which of the order's own plates we asked the vendor for -- and
-    it is what the xlsx sheets and ``fragment_name`` carry. ``plate_name`` is what the plate
+    it is what the xlsx sheets and ``naming.vendor_name`` carry. ``plate_name`` is what the plate
     is actually called, which is a different thing and is only known once the DNA has
     shipped: the vendor assigns it. Everything on the source side of a picklist is keyed on
     ``(plate_name, well)`` -- see ``echo.SourceWell`` -- and an order-time check, which has
@@ -192,19 +193,8 @@ class Placement:
     plate_name: str = ""
 
 
-def fragment_name(order_name: str, plate: int, well: str, construct: str,
-                  design_id: str, index: int, total: int) -> str:
-    """The vendor-facing name, in the shape the lab's script already produces.
-
-    ``<id><suffix>__<well>__<order>.<plate>__<family>``. The suffix letter appears only
-    when a family really is split, so a single-fragment order reads exactly as it does
-    today; ``a``/``b``/``c`` are how a split design is identified on a tube.
-    """
-    suffix = string.ascii_lowercase[index] if total > 1 else ""
-    return f"{design_id or construct}{suffix}__{well}__{order_name}.{plate}__{construct}"
-
-
-def lay_out(built: Sequence, order_name: str, layout: PlateLayout) -> List[Placement]:
+def lay_out(built: Sequence, order_code: str, layout: PlateLayout,
+            groups: Optional[Mapping[str, str]] = None) -> List[Placement]:
     """Assign every fragment of every construct to a source well, in order.
 
     **Identical eBlocks share one source well.** Constructs that share a junction share the
@@ -222,7 +212,15 @@ def lay_out(built: Sequence, order_name: str, layout: PlateLayout) -> List[Place
     where they share DNA. That keeps every construct's full recipe legible -- a table with
     one row per *ordered tube* could not say which constructs a tube belongs to without a
     second table to join against.
+
+    ``order_code`` and ``groups`` are what a name is built from (``order.naming``); the
+    well it is built *around* is assigned here, which is why the two meet in this loop.
+    ``groups`` is ``{construct label: group code}`` and is derived from ``built`` when a
+    caller does not pass one -- a caller with a spec passes ``naming.group_plan`` with the
+    spec's declared overrides, and only that caller can know about them.
     """
+    if groups is None:
+        groups = naming.group_plan(built)
     placements: List[Placement] = []
     seen: dict = {}
     plate, cursor = 1, 0
@@ -242,9 +240,10 @@ def lay_out(built: Sequence, order_name: str, layout: PlateLayout) -> List[Place
             cursor += 1
             placement = Placement(
                 plate=plate, well=well,
-                name=fragment_name(order_name, plate, well, item.construct.label,
-                                   item.construct.design_id, index,
-                                   len(item.fragments)),
+                name=naming.vendor_name(order_code, groups[item.construct.label],
+                                        plate, well, item.construct.label,
+                                        item.construct.design_id, index,
+                                        len(item.fragments)),
                 sequence=fragment.dna,
                 construct=item.construct.label,
                 fragment_index=index)
