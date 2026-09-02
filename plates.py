@@ -1,29 +1,31 @@
-"""Where each eBlock sits, and which wells go into which reaction.
+"""Where each tube sits, which wells feed which reaction, and the picklist that says so.
 
 Two coordinate systems meet here and they are not the same one. A **source** well is where
-a synthesised fragment arrives from the vendor; a **destination** well is one assembly
-reaction. ``JohnBercow.py`` can treat them as the same because it orders at most two
-fragments and lays out one destination per design; with two to four fragments per
-construct that stops being true, and the thing that breaks is silent -- every fragment
-gets a well, every transfer is written, and the reaction in each destination well is
-missing pieces.
+a synthesised fragment physically is; a **destination** well is one assembly reaction. With
+two to four fragments per construct that distinction stops being cosmetic, and what breaks
+when it is lost is silent -- every fragment gets a well, every transfer is written, and the
+reaction in each destination well is missing pieces.
 
-**One destination well per CONSTRUCT, because one construct is one reaction.** Not per
-family: a family is a group of designs that share a split (``order.spec``), and its
-designs are separate molecules assembled in separate tubes -- pooling them would be a
-different experiment, and the sequencing result could not say which design a colony came
-from. All of one construct's fragments transfer into its well, plus the vector.
+**One destination well per CONSTRUCT, because one construct is one reaction.** Destination
+wells are never shared. Source wells are shared freely wherever the DNA is identical, which
+is what keeps "paid for once" from becoming "assembled once" -- but the sharing is decided
+before this module sees anything: it is handed placements that already name their wells.
 
-That is the asymmetry the two halves of this module express. Source wells are shared
-wherever the DNA is identical (``lay_out``, under ``dedupe``), because two constructs
-that share a boundary share the fragment between it and their next one and there is no
-reason to buy it twice. Destination wells are never shared. Getting those the same way
-round is what keeps "paid for once" from becoming "assembled once".
+**How much of each thing moves is not decided here either.** This module says where things
+sit and which well feeds which reaction; ``echoworks.echo`` says how many nanolitres.
+``picklist_parts`` is the one place the two meet, and it is the function both front doors
+go through -- so a picklist built from a spreadsheet cannot be built to a different rule
+than one built from an order.
 
-**How much of each thing moves is not decided here.** This module says where things sit
-and which well feeds which reaction; ``order.echo`` says how many nanolitres. ``picklist``
-is the one place the two meet.
+**What deliberately is NOT here: how a layout is CHOSEN.** ``lay_out`` -- walking a build
+and assigning wells to fragments, deduplicating identical DNA, naming each tube for the
+vendor -- lives in ``protease_redesign.order.plates``, because it needs a build, an order
+name and the 30-character vendor naming rule, none of which this package knows about. That
+split is not tidiness: ``lay_out`` is the only thing in the original module that reached
+``order.naming``, and ``order.naming`` reaches ``protease_redesign.io``. Leaving it here
+would put the whole repo behind an import of this package.
 """
+
 
 from __future__ import annotations
 
@@ -32,7 +34,6 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import echo as echo_mod
-from . import naming
 from .echo import EchoPolicy
 
 #: Rows and columns per format. Row-major fill (A1, A2, ... A12, B1) matches what the
@@ -49,7 +50,7 @@ FORMATS: Dict[int, Tuple[int, int]] = {96: (8, 12), 384: (16, 24)}
 #: reagents went to `P1` -- a well that does not exist on a 96-well plate, on a plate the
 #: instrument was told was a 384PP. Every check passed.
 #:
-#: A data file's schema is knowledge and lives in `src/` (CLAUDE.md ## Layout), and the
+#: A data file's schema is knowledge and belongs in code rather than config, and the
 #: geometry of a catalogue plate is exactly that: `384PP` HAS 384 wells, and no config may
 #: say otherwise. `PlateLayout` derives its format from the policy's plate type, so the
 #: type is the single fact and the integer is gone from the config.
@@ -152,7 +153,8 @@ class PlateLayout:
 
     def to_params(self) -> Dict[str, Any]:
         # Written back in the shape it was read, so a lock fed in as a config gives the
-        # same run -- the test CLAUDE.md ## Configs sets for a lock. `plate_format` and
+        # same run -- the test any lock owes: feed it back in and get the same run.
+        # `plate_format` and
         # `destination_format` are DERIVED and are absent here for the same reason the
         # three retired keys are: a lock that restated them could disagree with the plate
         # type beside it, which is the duplication this change removes.
@@ -191,65 +193,6 @@ class Placement:
     construct: str
     fragment_index: int
     plate_name: str = ""
-
-
-def lay_out(built: Sequence, order_code: str, layout: PlateLayout,
-            groups: Optional[Mapping[str, str]] = None) -> List[Placement]:
-    """Assign every fragment of every construct to a source well, in order.
-
-    **Identical eBlocks share one source well.** Constructs that share a junction share the
-    fragments between it and their other boundaries, and after recoding those come out as
-    the same DNA -- so ordering them once is the difference between paying for what you
-    need and paying per construct. Two designs of one family that differ only at the C
-    terminus can share every fragment but the last.
-
-    Deduplication is on the **source** side only. Each construct keeps its own destination
-    well, because each is still its own assembly reaction; a shared source simply
-    transfers into more than one of them. Collapsing destinations too would pool reactions
-    that were deliberately kept separate.
-
-    One row is still returned per construct-fragment, sharing ``plate``/``well``/``name``
-    where they share DNA. That keeps every construct's full recipe legible -- a table with
-    one row per *ordered tube* could not say which constructs a tube belongs to without a
-    second table to join against.
-
-    ``order_code`` and ``groups`` are what a name is built from (``order.naming``); the
-    well it is built *around* is assigned here, which is why the two meet in this loop.
-    ``groups`` is ``{construct label: group code}`` and is derived from ``built`` when a
-    caller does not pass one -- a caller with a spec passes ``naming.group_plan`` with the
-    spec's declared overrides, and only that caller can know about them.
-    """
-    if groups is None:
-        groups = naming.group_plan(built)
-    placements: List[Placement] = []
-    seen: dict = {}
-    plate, cursor = 1, 0
-    names = wells(layout.plate_format)
-    for item in built:
-        for index, fragment in enumerate(item.fragments):
-            shared = seen.get(fragment.dna) if layout.dedupe else None
-            if shared is not None:
-                placements.append(Placement(
-                    plate=shared.plate, well=shared.well, name=shared.name,
-                    sequence=fragment.dna, construct=item.construct.label,
-                    fragment_index=index))
-                continue
-            if cursor >= len(names):
-                plate, cursor = plate + 1, 0
-            well = names[cursor]
-            cursor += 1
-            placement = Placement(
-                plate=plate, well=well,
-                name=naming.vendor_name(order_code, groups[item.construct.label],
-                                        plate, well, item.construct.label,
-                                        item.construct.design_id, index,
-                                        len(item.fragments)),
-                sequence=fragment.dna,
-                construct=item.construct.label,
-                fragment_index=index)
-            placements.append(placement)
-            seen[fragment.dna] = placement
-    return placements
 
 
 def distinct(placements: Sequence[Placement]) -> List[Placement]:
@@ -561,56 +504,3 @@ def pad_target_for(placements: Sequence[Placement], policy: EchoPolicy,
         totals[placement.construct] = totals.get(placement.construct, 0.0) + \
             policy.insert_nl(len(placement.sequence), ng)
     return echo_mod.pad_target_nl(totals)
-
-
-def source_names_for(built: Sequence, placements: Sequence[Placement], order_name: str,
-                     species: str, enzyme: str, stamp: str) -> Dict[int, str]:
-    """``{plate number: the name an order proposes for it}``. The default for ``picklist``."""
-    return {plate: source_plate_name(stamp, order_name, plate, species, enzyme)
-            for plate in sorted({p.plate for p in placements})}
-
-
-def echo_transfers(placements: Sequence[Placement], built: Sequence, order_name: str,
-                   species: str, enzyme: str, layout: PlateLayout, stamp: str,
-                   policy: EchoPolicy,
-                   concentrations: Optional[Mapping[str, float]] = None,
-                   ) -> List[Dict[str, Any]]:
-    """The eBlock half of ``picklist``, derived from ``built``.
-
-    **Fragments only. The backbone is not here** -- it is a component of the master mix,
-    not a hand-loaded well, and modelling it as a well is what let one well serve two
-    different backbones; see ``order.echo``.
-
-    Each fragment is dosed to ``policy.insert_fmol`` from its own length, so a construct's
-    total insert volume grows with its fragment count and with how long its pieces are.
-    """
-    inserts, _, _ = picklist_parts(
-        placements, destinations([item.construct.label for item in built],
-                                 layout.destination_format),
-        vectors_by_label(built), policy, enzymes_by_vector(built),
-        destination_plate=layout.destination_plate,
-        source_names=source_names_for(built, placements, order_name, species, enzyme, stamp),
-        concentrations=concentrations)
-    return inserts
-
-
-def vectors_by_label(built: Sequence) -> Dict[str, str]:
-    """``{construct label: vector code}``, the mapping ``picklist`` chooses each mix from."""
-    return {item.construct.label: item.vector.code for item in built}
-
-
-def enzymes_by_vector(built: Sequence) -> Dict[str, str]:
-    """``{vector code: assembly enzyme}``, straight off the vector table.
-
-    Read from the same ``Vector`` objects ``build`` digested with, so the enzyme in the mix
-    and the enzyme the eBlocks were designed for cannot be different ones. A worksheet holds
-    a table rather than these objects and looks the same fact up in the vector table it
-    loads; both end at ``vectors.yaml``'s ``enzyme:``, which is the only place it is said.
-    """
-    return {item.vector.code: item.vector.enzyme for item in built}
-
-
-def source_plate_name(stamp: str, order_name: str, plate: int, species: str,
-                      enzyme: str) -> str:
-    """``<date>_<order>.<plate>_<species>_<enzyme>``, the lab's existing convention."""
-    return f"{stamp}_{order_name}.{plate}_{species}_{enzyme}"

@@ -99,7 +99,7 @@ def conflicting_pairs(labelled: Sequence[Tuple[str, str]]) -> List[Tuple[str, st
     Takes ``(label, overhang)`` rather than bare overhangs because the answer a person
     needs is *which two junctions*, not that a clash exists somewhere. Returns every pair
     rather than the first: a report that stops at one clash sends someone round the loop
-    once per clash, and CLAUDE.md ## Failure policy asks for the whole batch.
+    once per clash, and a batch operation owes the caller the whole batch.
     """
     found: List[Tuple[str, str, str]] = []
     for i, (label_a, oh_a) in enumerate(labelled):

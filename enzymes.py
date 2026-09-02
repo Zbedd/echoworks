@@ -17,7 +17,7 @@ only job is to give the enzyme somewhere to sit. So they are copied verbatim and
 leaving the declared overhang length. A new enzyme must arrive with its adapters.
 
 The enzyme table is knowledge about the world, like a codon table, so it lives in ``src``
-rather than ``configs`` (CLAUDE.md ## Layout: a data file's schema is knowledge). What
+rather than in a config file: a data file's schema is knowledge, not a preference. What
 belongs in a config is which enzyme a *vector* uses, and that is in ``configs/order/``.
 """
 

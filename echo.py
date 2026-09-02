@@ -102,10 +102,27 @@ class EchoPolicy:
     #: Insert:vector molar ratio, the worksheet's "aim for 2 (2 Insert : 1 vector)".
     vector_ratio: float
     eblock_stock_ng_ul: float
-    #: The backbone miniprep, assumed. A scalar serves every backbone; a mapping gives one
-    #: per code. Unlike a well, a concentration MAY legitimately repeat, so a mapping here
-    #: carries none of the risk ``vector_well`` did.
-    vector_stock_ng_ul: Any
+    #: **Every backbone this config can dose, and the three facts that dose it.**
+    #: ``{code: {"enzyme": str, "bp": int|None, "ng_per_ul": float|None}}``.
+    #:
+    #: This replaced a ``dosing.vector_stock_ng_ul`` that carried only the concentration,
+    #: while the enzyme lived in a separate design file and the length was read out of a
+    #: pinned FASTA. Three facts about one tube, in three places, and only one of them
+    #: reachable by somebody who has a plasmid and no design pipeline -- so a lab member
+    #: could not describe their own backbone at all, and the numbers that dosed a plate
+    #: could not be re-derived from the run's lock without also having the repo at the
+    #: commit it was read at.
+    #:
+    #: All three are master-mix terms and nothing else: ``enzyme`` picks
+    #: ``reagents.<enzyme>.u_per_ul``, and ``bp`` with ``ng_per_ul`` decide how much of the
+    #: mix is vector and how much is water. **None of them moves a transfer volume**, which
+    #: is exactly why a wrong one is invisible -- the picklist is byte-identical whatever
+    #: they say -- and why ``null`` is a refusal rather than a hole to fall through.
+    #:
+    #: A ``default`` entry is honoured for ``bp``/``ng_per_ul`` lookups and is deliberately
+    #: null in the shipped config: a backbone somebody adds must not inherit another lab's
+    #: miniprep.
+    backbones: Mapping[str, Mapping[str, Any]]
     #: Runs expected from one fill of the plate. Read only by the sufficiency check.
     intended_runs: int
     #: **µL of TE each eBlock is resuspended into. One number, and every use of it.**
@@ -164,6 +181,18 @@ class EchoPolicy:
     #: with a lock entry. The incubation is now rendered from the plate's own fragment
     #: counts -- see ``write._incubation_section``.
     reagents: Mapping[str, Any] = field(default_factory=dict)
+    #: Type IIS enzymes this config declares, on top of the ones the package ships.
+    #: ``{name: {recognition, spacer, overhang, adapter5?, adapter3?}}``. Read by
+    #: ``fidelity.enzymes_from_config``; nothing here doses from it. Carried on the policy
+    #: so a redefined geometry reaches the run's lock -- a plate cut by somebody's local
+    #: BsmBI entry has to say so.
+    enzymes: Mapping[str, Any] = field(default_factory=dict)
+    #: ``{enabled: bool, enzyme: str|None}`` -- whether the one-pot assembly check runs and,
+    #: if a plate is cut with one enzyme throughout, which. ``None`` means "use each
+    #: backbone's own", which is the right answer for a plate carrying two backbones cut
+    #: with two enzymes. **Recorded either way**, because a check that silently did not run
+    #: is worse than one that was never written.
+    fidelity: Mapping[str, Any] = field(default_factory=dict)
 
     def _stock_u_per_ul(self, reagent: str) -> float:
         """A reagent's stock activity, from ``reagents:``, or raise.
@@ -208,41 +237,51 @@ class EchoPolicy:
         return sorted(name for name in (self.reagents or {})
                       if name in ENZYMES and ENZYMES[name].assembly)
 
-    def vector_ng_per_ul(self, code: str) -> float:
-        """This backbone's miniprep concentration.
-
-        A scalar serves every backbone; a mapping may name one per code, with ``default``
-        as the fallback. A missing code with no default raises rather than guessing -- the
-        concentration decides how much of the mix is vector, so a guess is a backbone dose
-        nobody chose and one that no transfer volume would reveal.
+    def _backbone(self, code: str, field: str, what: str) -> Any:
+        """One fact about one backbone, or a refusal that says what the number is for.
 
         **A named code whose value is null is a refusal, not a hole to fall through**, and
-        it is how this config records a backbone nobody has quantified. The distinction
+        it is how this config records a backbone nobody has measured. The distinction
         matters because the failure it prevents is silent in both directions: too little
         vector under-doses the ligation, too much over-doses it, and either way the mix is
         made, the plate cycles and the picklist is byte-identical. A number that was never
         measured is worse than no number, so ``null`` says so out loud and stops the run in
         front of whoever is preparing it.
         """
-        stock = self.vector_stock_ng_ul
-        if not isinstance(stock, Mapping):
-            return float(stock)
+        table = self.backbones or {}
         for key in (code, "default"):
-            if key in stock:
-                value = stock[key]
-                if value is None:
-                    raise ValueError(
-                        f"`vector_stock_ng_ul` names {code!r} with no value, which is how "
-                        f"this config records a backbone whose miniprep has not been "
-                        f"quantified. Nanodrop it and put the number in "
-                        f"`configs/order/echo.yaml`, or point `--echo-config` at a copy "
-                        f"carrying today's preps. It decides the vector/water split in "
-                        f"every mix well; no transfer volume would show it was wrong."
-                        + ("" if key == code else f" (matched via `default`, not {code!r}.)"))
-                return float(value)
+            entry = table.get(key)
+            if entry is None:
+                continue
+            value = entry.get(field)
+            if value is None:
+                raise ValueError(
+                    f"backbone {code!r} has no `{field}`, which is how this config records "
+                    f"a backbone nobody has {what}. Add it under "
+                    f"`backbones.{code}.{field}`. It decides the vector/water split in "
+                    f"every mix well, and no transfer volume would show it was wrong."
+                    + ("" if key == code else f" (matched via `default`, not {code!r}.)"))
+            return value
         raise ValueError(
-            f"`vector_stock_ng_ul` names {sorted(stock)} and not {code!r}, and has no "
-            f"`default`. Add the miniprep concentration for that backbone.")
+            f"`backbones` names {sorted(k for k in table)} and not {code!r}, and has no "
+            f"`default`. Add that backbone, with its assembly enzyme, its length in bp and "
+            f"its miniprep concentration.")
+
+    def vector_ng_per_ul(self, code: str) -> float:
+        """This backbone's miniprep concentration, in ng/uL."""
+        return float(self._backbone(code, "ng_per_ul", "quantified"))
+
+    def vector_bp(self, code: str) -> int:
+        """This backbone's length in bp, for the fmol the mix needs."""
+        return int(self._backbone(code, "bp", "measured the length of"))
+
+    def vector_enzyme(self, code: str) -> str:
+        """The assembly enzyme this backbone is cut with.
+
+        Never a fallback. A mix dosed with an enzyme that cannot cut its own vector gives no
+        colonies and reads at the bench as a ligation that did not work.
+        """
+        return str(self._backbone(code, "enzyme", "said which enzyme cuts"))
 
     @property
     def buffer_ul(self) -> float:
@@ -385,9 +424,8 @@ class EchoPolicy:
             insert_fmol_per_ul_rxn=float(dosing["insert_fmol_per_ul_rxn"]),
             vector_ratio=float(dosing["vector_ratio"]),
             eblock_stock_ng_ul=float(dosing["eblock_stock_ng_ul"]),
-            vector_stock_ng_ul=(dict(dosing["vector_stock_ng_ul"])
-                                if isinstance(dosing["vector_stock_ng_ul"], Mapping)
-                                else float(dosing["vector_stock_ng_ul"])),
+            backbones={str(code): dict(entry or {})
+                       for code, entry in (entry.get("backbones") or {}).items()},
             intended_runs=int(dosing["intended_runs"]),
             resuspension_ul=float(dosing["resuspension_ul"]),
             buffer_stock_x=float(mix["buffer_stock_x"]),
@@ -396,6 +434,8 @@ class EchoPolicy:
             enzyme_glycerol_pct=float(mix["enzyme_glycerol_pct"]),
             glycerol_table_max_pct=float(mix["glycerol_table_max_pct"]),
             reagents=dict(entry.get("reagents") or {}),
+            enzymes=dict(entry.get("enzymes") or {}),
+            fidelity=dict(entry.get("fidelity") or {}),
         )
         # **THIS READER HAS NO BACK-COMPATIBILITY, AND THAT IS A DECISION RATHER THAN AN
         # OVERSIGHT.** It briefly read four older spellings -- `eblock_load_ul`,
@@ -465,7 +505,8 @@ class EchoPolicy:
 
         **Every key this class reads is emitted, and no key it derives is.**
         ``from_mapping(to_params())`` must return an equal policy -- that is the test
-        CLAUDE.md ## Configs and locks sets, and an order whose lock fails it cannot be
+        any lock owes -- feed it back in and get the same run -- and a run whose lock
+        fails it cannot be
         re-read by ``order.relayout``.
         """
         return {
@@ -484,9 +525,6 @@ class EchoPolicy:
                        "insert_fmol_per_ul_rxn": self.insert_fmol_per_ul_rxn,
                        "vector_ratio": self.vector_ratio,
                        "eblock_stock_ng_ul": self.eblock_stock_ng_ul,
-                       "vector_stock_ng_ul": (dict(self.vector_stock_ng_ul)
-                                              if isinstance(self.vector_stock_ng_ul, Mapping)
-                                              else self.vector_stock_ng_ul),
                        "intended_runs": self.intended_runs,
                        "resuspension_ul": self.resuspension_ul},
             "master_mix": {"buffer_stock_x": self.buffer_stock_x,
@@ -494,7 +532,10 @@ class EchoPolicy:
                            "t4_ligase_u_per_ul_rxn": self.t4_ligase_u_per_ul_rxn,
                            "enzyme_glycerol_pct": self.enzyme_glycerol_pct,
                            "glycerol_table_max_pct": self.glycerol_table_max_pct},
+            "backbones": {code: dict(entry) for code, entry in (self.backbones or {}).items()},
             "reagents": dict(self.reagents),
+            "enzymes": {k: dict(v) for k, v in (self.enzymes or {}).items()},
+            "fidelity": dict(self.fidelity or {}),
         }
 
     # -- dosing -------------------------------------------------------------------------
