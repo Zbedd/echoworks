@@ -20,7 +20,6 @@ eighteen produced. That is the claim the whole extraction rests on.
 
 from __future__ import annotations
 
-import shutil
 import sys
 from pathlib import Path
 
