@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "echoworks"
+version = "0.1.0"
+description = "Golden Gate on an acoustic dispenser: what to pipette, how much, and into which well"
+requires-python = ">=3.10"
+# THE CORE DECLARES NOTHING. It takes objects and Mappings and returns objects, so a lab
+# member who only wants a picklist out of CSVs pays for no dependency at all.
+# `tests/test_echoworks_firewall.py` reads this table and refuses any import not in it.
+dependencies = []
+
+[project.optional-dependencies]
+# What the emit layer needs: the run lock, and the plate maps.
+echoworks = [
+    "pyyaml>=6.0",
+    "matplotlib>=3.7",
+]
+# Only for reading a vendor's .xlsx. A CSV needs none of it.
+xlsx = [
+    "openpyxl>=3.1",
+]
+dev = [
+    "pytest>=7.4",
+    "ruff>=0.4",
+]
+
+[project.scripts]
+echoworks = "echoworks.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]

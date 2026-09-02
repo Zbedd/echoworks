@@ -1,0 +1,268 @@
+"""The lab's door: three files in, a plate out — and the invariant that keeps it honest.
+
+Nobody in this lab uses ``echoworks_io``; the campaign has its own adaptor. That is exactly
+why it needs pinning hardest. A path only strangers exercise is a path that rots, and the
+symptom is not a crash — it is a lab member somewhere getting a well-formed picklist for a
+plate that is subtly not theirs.
+
+Two kinds of test here:
+
+* **The refusals**, driven with files that are deliberately wrong. A recipe naming a tube
+  the sheet does not carry is the one that matters most: it produces a reaction dosed one
+  fragment short, and a short Golden Gate still cycles, still gives colonies, and comes back
+  days later looking exactly like a bad ligation.
+* **The round trip**, which is the structural guarantee. A ``Job`` built by *either*
+  converter, written out through this one and read back, must be the same job. It is the
+  same test ``## Configs and locks`` already sets for a lock — feed it back in and get the
+  same run — applied to the seam between the two front doors.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "src"))
+
+from echoworks import build as build_mod  # noqa: E402
+from echoworks.echo import EchoPolicy  # noqa: E402
+from echoworks.job import Job  # noqa: E402
+from echoworks_io import read as read_mod  # noqa: E402
+from echoworks_io import write as write_mod  # noqa: E402
+
+EXAMPLE = REPO / "src" / "echoworks" / "echo.example.yaml"
+
+SHEET = """name,plate,well,bp,sequence,ng_per_ul
+a,PLATE1,A1,600,{a},20
+b,PLATE1,A2,400,{b},20
+c,PLATE1,A3,500,{c},20
+"""
+RECIPE = """reaction,backbone,f1,f2
+B1,MY_VECTOR,a,b
+B2,MY_VECTOR,c,
+"""
+
+
+def _dna(left: str, body_len: int, right: str) -> str:
+    """An eBlock with real BsaI adapters, so `--check-assembly` has something to digest."""
+    body = "ACGT" * body_len
+    core = f"{left}{body}{right}"
+    return f"ATACTACGGTCTCA{core}TGAGACCGTAGTAT"
+
+
+@pytest.fixture
+def plate(tmp_path) -> Path:
+    """Three files a lab member could have typed, with a config that actually doses."""
+    seqs = {"a": _dna("AGGA", 143, "CTCA"), "b": _dna("CTCA", 93, "TTCC"),
+            "c": _dna("AGGA", 118, "TTCC")}
+    lengths = {k: len(v) for k, v in seqs.items()}
+    sheet = "name,plate,well,bp,sequence,ng_per_ul\n" + "".join(
+        f"{k},PLATE1,A{i+1},{lengths[k]},{seqs[k]},20\n" for i, k in enumerate("abc"))
+    (tmp_path / "source_sheet.csv").write_text(sheet)
+    (tmp_path / "recipe.csv").write_text(RECIPE)
+    config = yaml.safe_load(EXAMPLE.read_text())
+    config["backbones"] = {"MY_VECTOR": {"enzyme": "BsaI", "bp": 5698, "ng_per_ul": 126.0}}
+    (tmp_path / "echo.yaml").write_text(yaml.safe_dump(config, sort_keys=True))
+    return tmp_path
+
+
+def _job(plate: Path) -> Job:
+    job, _ = read_mod.read([plate / "source_sheet.csv"], plate / "recipe.csv",
+                           plate / "echo.yaml", destination_plate="PCR96-1")
+    return job
+
+
+# -- the door opens ------------------------------------------------------------------------
+
+def test_three_files_become_a_plate(plate):
+    job = _job(plate)
+    assert len(job.tubes) == 3
+    assert [r.label for r in job.reactions] == ["B1", "B2"]
+    assert job.reactions[0].fragments == ("a", "b")
+    # `reaction` doubles as the destination well: a person writing `B1` means the well, and
+    # making them write it twice is how the two come to disagree.
+    assert job.destinations() == {"B1": "B1", "B2": "B2"}
+    assert job.measured is True
+
+
+def test_a_plate_from_three_files_emits_a_picklist(plate, tmp_path):
+    written = build_mod.build(_job(plate), tmp_path / "out", "20260901T000000Z")
+    names = {p.name for p in written}
+    assert {"echo.csv", "wells.md", "instructions.md", "run.lock.yaml"} <= names
+    rows = (tmp_path / "out" / "echo.csv").read_text().strip().splitlines()
+    assert rows[0].startswith("Source Plate Name")
+    # Every reaction lands on its nominal volume, which is the invariant the whole dosing
+    # scheme exists to hold -- checked here through the LAB's door, not the campaign's.
+    import csv
+    totals = {}
+    for row in csv.DictReader((tmp_path / "out" / "echo.csv").open()):
+        totals.setdefault(row["Destination Well"], 0.0)
+        totals[row["Destination Well"]] += float(row["Transfer Volume"])
+    assert set(totals) == {"B1", "B2"}
+    assert all(abs(v - 2000.0) < 1e-6 for v in totals.values()), totals
+
+
+# -- the refusals that stand in for the sequence join ---------------------------------------
+
+def test_a_recipe_naming_a_tube_the_sheet_lacks_is_refused(plate):
+    """The single most valuable refusal on this door.
+
+    Nothing downstream could see it: the picklist would be well-formed, every well it names
+    would exist, and the reaction would still total its nominal volume because the mix is
+    drawn as the remainder.
+    """
+    (plate / "recipe.csv").write_text("reaction,backbone,f1,f2\nB1,MY_VECTOR,a,typo\n")
+    with pytest.raises(ValueError, match="which no row of the source sheet names"):
+        _job(plate)
+
+
+def test_a_sheet_with_neither_length_nor_sequence_is_refused(plate):
+    """The dose is molar. A volume comes from a length and a concentration."""
+    (plate / "source_sheet.csv").write_text("name,plate,well,ng_per_ul\na,PLATE1,A1,20\n")
+    with pytest.raises(read_mod.ReadError, match="bp or sequence"):
+        _job(plate)
+
+
+def test_a_half_measured_sheet_is_refused(plate):
+    """One plate cannot be half measured: nothing in the picklist would say which tubes were
+    dosed off a number and which off an assumption."""
+    text = (plate / "source_sheet.csv").read_text().replace(",20\n", ",\n", 1)
+    (plate / "source_sheet.csv").write_text(text)
+    with pytest.raises(read_mod.ReadError, match="half measured"):
+        _job(plate)
+
+
+def test_a_column_matched_by_position_is_never_accepted(plate):
+    """A sheet read positionally is a well-formed picklist for the wrong molecules."""
+    (plate / "source_sheet.csv").write_text("col1,col2,col3,col4\na,PLATE1,A1,600\n")
+    with pytest.raises(read_mod.ReadError, match="matched by NAME, never by position"):
+        _job(plate)
+
+
+def test_a_reaction_with_no_backbone_is_refused(plate):
+    """The mix is made per backbone and its enzyme comes from there."""
+    (plate / "recipe.csv").write_text("reaction,backbone,f1\nB1,,a\n")
+    with pytest.raises(read_mod.ReadError, match="name no backbone"):
+        _job(plate)
+
+
+def test_long_form_recipes_are_accepted(plate):
+    """What a script emits: one row per fragment, repeating the reaction."""
+    (plate / "recipe.csv").write_text(
+        "reaction,backbone,fragment\nB1,MY_VECTOR,a\nB1,MY_VECTOR,b\nB2,MY_VECTOR,c\n")
+    job = _job(plate)
+    assert job.reactions[0].fragments == ("a", "b")
+    assert job.reactions[1].fragments == ("c",)
+
+
+# -- the invariant --------------------------------------------------------------------------
+
+def test_a_job_survives_the_round_trip(plate, tmp_path):
+    """``read(*write(job))`` is the same job, on every field that reproduces a run.
+
+    This is what makes the two front doors one implementation rather than two that happen to
+    agree today. When it fails it names the field, and that name is the deliverable: it is
+    the thing the three-file contract cannot express.
+    """
+    assert write_mod.round_trips(_job(plate), tmp_path / "rt") == []
+
+
+def test_the_round_trip_notices_a_field_it_cannot_carry(plate, tmp_path):
+    """A guard on the guard: an invariant that cannot fail is not an invariant.
+
+    ``notes`` is excluded from ``dosing_key`` on purpose, so perturbing something that IS in
+    it must be caught -- otherwise a green round trip would mean nothing.
+    """
+    from dataclasses import replace
+
+    job = _job(plate)
+    moved = replace(job, destination_plate="SOMEWHERE ELSE")
+    sheet, recipe, config = write_mod.write(job, tmp_path / "rt")
+    reread, _ = read_mod.read([sheet], recipe, config, destination_plate="PCR96-1")
+    assert reread.dosing_key() != moved.dosing_key()
+
+
+def test_the_example_config_refuses_to_dose_until_it_is_filled_in():
+    """The shipped config must not carry another lab's numbers, and must say so out loud.
+
+    A default here would be a backbone concentration nobody chose, applied to somebody
+    else's plasmid, changing no transfer volume and therefore invisible in every output.
+    """
+    policy = EchoPolicy.from_mapping(yaml.safe_load(EXAMPLE.read_text()))
+    assert policy.backbones, "the example must show the shape of a backbone entry"
+    with pytest.raises(ValueError, match="has no `ng_per_ul`"):
+        policy.vector_ng_per_ul("MY_VECTOR")
+
+
+def test_the_assembly_check_runs_through_the_lab_door(plate, tmp_path):
+    """`--check-assembly` reaches the fidelity module and refuses DNA that cannot circularise."""
+    job = _job(plate)
+    written = build_mod.build(job, tmp_path / "ok", "20260901T000000Z",
+                              check_fidelity=True,
+                              backbone_ends={"MY_VECTOR": ("AGGA", "TTCC")})
+    assert written
+    assert yaml.safe_load((tmp_path / "ok" / "run.lock.yaml").read_text())["fidelity_checked"]
+
+    # ... and the same plate against a backbone whose ends the inserts cannot enter.
+    with pytest.raises(build_mod.BuildError, match="cannot ligate into the vector"):
+        build_mod.build(job, tmp_path / "bad", "20260901T000000Z", check_fidelity=True,
+                        backbone_ends={"MY_VECTOR": ("TATG", "TAAT")})
+
+
+# -- what did not arrive --------------------------------------------------------------------
+
+def test_a_missing_tube_drops_its_whole_reaction(plate):
+    """The failure is a TUBE and the exclusion is a REACTION.
+
+    Identical DNA is bought once, so one tube feeds as many reactions as share it. Dropping
+    the reaction rather than its missing transfer is the point: a destination well dosed with
+    every fragment but one still cycles, still ligates what it has and still gives colonies,
+    so at the bench a short reaction is indistinguishable from a working one.
+    """
+    (plate / "missing.txt").write_text("# the vendor's failure notice\nb\n")
+    job, casualties = read_mod.read(
+        [plate / "source_sheet.csv"], plate / "recipe.csv", plate / "echo.yaml",
+        destination_plate="PCR96-1", undelivered=plate / "missing.txt")
+    # B1 needed a and b; B2 needed only c.
+    assert [r.label for r in job.reactions] == ["B2"]
+    assert casualties == {"B1": ("b",)}
+    # The tube itself stays: it is still physically on the plate, and the reagent row has to
+    # walk around it. Removing it would have the mix pipetted onto somebody's DNA.
+    assert len(job.tubes) == 3
+
+
+def test_a_name_that_matches_nothing_is_refused(plate):
+    """A typo that silently matched nothing would build the plate INCLUDING the reaction that
+    cannot be built -- the failure the list exists to prevent, via the mechanism meant to
+    prevent it."""
+    (plate / "missing.txt").write_text("bb\n")
+    with pytest.raises(ValueError, match="are not on this plate"):
+        read_mod.read([plate / "source_sheet.csv"], plate / "recipe.csv", plate / "echo.yaml",
+                      destination_plate="PCR96-1", undelivered=plate / "missing.txt")
+
+
+def test_a_plate_with_nothing_left_is_refused(plate):
+    """A folder holding documents for no reactions reads as one that ran."""
+    (plate / "missing.txt").write_text("a\nc\n")
+    with pytest.raises(ValueError, match="nothing left to build"):
+        read_mod.read([plate / "source_sheet.csv"], plate / "recipe.csv", plate / "echo.yaml",
+                      destination_plate="PCR96-1", undelivered=plate / "missing.txt")
+
+
+def test_comments_and_blank_lines_are_ignored(plate):
+    """`#` starts a comment, so the list can say WHY -- the only place that gets recorded."""
+    (plate / "missing.txt").write_text("# shipped short 2026-09-01\n\nb  # no yield\n")
+    assert read_mod.read_undelivered(plate / "missing.txt") == ["b"]
+
+
+def test_the_reduced_plate_still_round_trips(plate, tmp_path):
+    """A plate short of a reaction is still a plate, and must survive the contract intact."""
+    (plate / "missing.txt").write_text("b\n")
+    job, _ = read_mod.read([plate / "source_sheet.csv"], plate / "recipe.csv",
+                           plate / "echo.yaml", destination_plate="PCR96-1",
+                           undelivered=plate / "missing.txt")
+    assert write_mod.round_trips(job, tmp_path / "rt") == []
