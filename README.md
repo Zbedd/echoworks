@@ -42,7 +42,7 @@ before you spend a plate on finding out they do not.
 ## If it refuses
 
 It will tell you what to change. Every refusal names the fix in the units you are holding —
-"resuspend into at least 24 µL", "backbone `LM0627` has no `ng_per_ul`". A refusal is not a
+"resuspend into at least 24 µL", "backbone `pVEC1` has no `ng_per_ul`". A refusal is not a
 crash; it is the tool declining to make a plate that would look fine and be wrong.
 
 That is the whole design brief. The failure this exists to prevent produces a well-formed

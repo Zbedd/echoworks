@@ -65,7 +65,7 @@ def _incubation_for(fragments: int) -> str:
 def _incubation_section(sizes: Mapping[int, int]) -> List[str]:
     """How long to incubate, derived from what this plate actually carries.
 
-    **This used to be a `cycling:` block in ``configs/order/echo.yaml`` and it was in the
+    **This used to be a `cycling:` block in the config and it was in the
     wrong place twice.** Nothing dosed from it, nothing refused on it and the ECHO never saw
     it -- a person sets a block by hand -- so it was the one entry on a class of transfer
     constants that was not one. And being plate-wide, it could not be right: it read 20
@@ -242,7 +242,7 @@ def _mix_recipe_section(policy, recipes: Sequence["echo_mod.RecipeRow"]) -> List
         # nothing loaded into it.
         lines += [f"No pinned backbone map for {', '.join(unpinned)}, so its "
                   f"vector and water split cannot be computed here — see "
-                  f"`data/vectors/README.md`.", ""]
+                  f"the backbone's own entry.", ""]
     return lines
 
 
@@ -331,9 +331,10 @@ def render(policy, fragment_counts: Mapping[int, int], base: str, plan, mix_nl: 
     # well a few lines down, and a second listing is the same table twice -- the failure
     # this file is otherwise careful about, one fact rendered from two places. What is
     # worth saying once is that the mix is per BACKBONE: a construct assembled against the
-    # wrong one is a dead reaction (LM1423's TATG/TAAT fragments cannot ligate into an
-    # AGGA/TTCC backbone) or a right-sized protein with its His tag on the wrong terminus
-    # (LM0627 against LM1371), and the second is the one nothing else can see.
+    # wrong one is a dead reaction -- fragments cut for a TATG/TAAT backbone cannot ligate
+    # into an AGGA/TTCC one -- or a right-sized protein with its tag on the wrong terminus,
+    # where two backbones share their ends and differ only in where they put it. The second
+    # is the one nothing else can see.
     lines.append("## Reactions on this plate")
     lines.append("")
     lines.append(", ".join(f"**{sizes[size]}** x {size}-fragment"

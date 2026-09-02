@@ -240,8 +240,8 @@ def read_recipe(path: Path) -> List[Reaction]:
     thinks in -- the lab calculator this package replaces has columns for eBlock 1 to 4::
 
         reaction, backbone, f1,       f2,       f3
-        A1,       LM0627,   LJD0310,  LJD0311,
-        A2,       LM0627,   LJD0312,
+        A1,       pVEC1,    frag_a,   frag_b,
+        A2,       pVEC1,    frag_c,
 
     Long form is what a script emits and is accepted too: one row per fragment, repeating
     the reaction. Detected by the presence of a ``fragment`` column, never by counting rows.

@@ -845,7 +845,7 @@ def _draw_recipe_sheet(figure, plt, theme, width_in: float, height_in: float,
              "split across several, each carrying this recipe."]
     if any(row.unpinned for row in recipes):
         notes += ["", "? = no pinned backbone map, so the vector and water split cannot be "
-                      "computed —", "see data/vectors/README.md."]
+                      "computed —", "see that backbone's entry."]
     for note in notes:
         figure.text(x_in / width_in, at(y), note, va="top",
                     fontsize=theme.pt("annotation"), color=theme["ink_secondary"])

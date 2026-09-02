@@ -1,12 +1,11 @@
 """Type IIS enzymes as data, because the overhang is not always four bases long.
 
-``JohnBercow.py`` keeps its enzymes in three separate dicts -- ``avoid_seq``,
-``gg_adapters``, ``cuts`` -- and then hard-codes ``4`` in the code that splits a gene
-(``sticky_4bp``, ``dna_seq[best+4:]``). For BsaI that is right. For SapI, whose overhang
-is **three** bases, the same code silently builds junctions one base too long: the
-adapters come out of the SapI entry, the split does not, and nothing compares them. That
-is why the overhang length lives on the enzyme here and every consumer reads it off the
-object rather than writing a literal.
+The script this replaces kept its enzymes in three separate dicts -- one of sites to avoid,
+one of adapters, one of cut offsets -- and then hard-coded ``4`` in the code that splits a
+gene. For BsaI that is right. For SapI, whose overhang is **three** bases, the same code
+silently builds junctions one base too long: the adapters come out of the SapI entry, the
+split does not, and nothing compares them. That is why the overhang length lives on the
+enzyme here and every consumer reads it off the object rather than writing a literal.
 
 **Adapters are stored as the lab's literals, not generated.** They could be derived --
 ``atactac`` + recognition + one spacer base is the pattern both entries follow -- but
@@ -18,7 +17,7 @@ leaving the declared overhang length. A new enzyme must arrive with its adapters
 
 The enzyme table is knowledge about the world, like a codon table, so it lives in ``src``
 rather than in a config file: a data file's schema is knowledge, not a preference. What
-belongs in a config is which enzyme a *vector* uses, and that is in ``configs/order/``.
+belongs in a config is which enzyme a *backbone* uses -- ``backbones.<code>.enzyme``.
 """
 
 from __future__ import annotations
@@ -112,7 +111,7 @@ class Enzyme:
 
 
 #: The two enzymes this lab's entry vectors actually use, with the adapters
-#: ``JohnBercow.py`` orders with today. Verbatim, so an eBlock built here is the same
+#: the replaced script ordered with. Verbatim, so an eBlock built here is the same
 #: molecule as one built there -- ``tests/test_order.py`` pins that.
 ENZYMES: Dict[str, Enzyme] = {
     "BsaI": Enzyme(

@@ -13,20 +13,19 @@ construction rather than by choosing a divisible total.
 
 **The vector is in the master mix.** It is not transferred from a hand-loaded well of its
 own. ``PlateLayout.vector_wells`` modelled the well as an *attribute of a vector*, which
-may repeat freely -- and did: the r09 plate named well ``X`` for both LM0627 (C-terminal
-SNAC-His) and LM1371 (N-terminal His), two different plasmids in one physical well. Both
-take AGGA/TTCC ends, so the wrong one still assembles, expresses and purifies, with the
-His run on the wrong terminus. Nothing caught it because every other check reasons from
-the vector table and the plan, and none of them can see a pipetting instruction.
+may repeat freely -- and did, on a real plate: one well name was given to two different
+backbones, one carrying a C-terminal tag and one an N-terminal tag. Both took the same
+terminal overhangs, so the wrong one still assembles, expresses and purifies, with the tag
+on the wrong end. Nothing caught it because every other check reasons from the backbone
+table and the plan, and none of them can see a pipetting instruction.
 
 Here the mix is derived from the set of vectors the order actually names, and its wells are
 allocated from that sorted set (``mix_plan``). There is no well name to type, so there is
 nothing to type twice. That is the whole fix: the bad state is unrepresentable rather than
 detected.
 
-The constants are transcribed in ``configs/order/echo.yaml`` from the lab's ECHO calculator
-(the "4 Fragments - 2 uL" sheet of the GGA calculations workbook, which is unpublished and
-not in the repo). Read that file's comments before changing a number here; several sit
+The constants are transcribed in the config from the lab's ECHO calculator
+(its four-fragment, 2 uL sheet). Read that file's comments before changing a number here; several sit
 against instrument limits rather than preferences, and each carries the arithmetic that
 reproduces the workbook's own cells so the transcription can be re-checked without it.
 
@@ -40,10 +39,10 @@ enzyme it can never reach. ``check_mix_is_coherent`` remains as the guard that p
 actually happened.
 
 **A backbone whose mix will not fit one well is split across several** (``mix_plan``), each
-carrying the same recipe and the same headroom. LM1371's 33 reactions on r09 need
-20 + 5 + 47.85 = 72.85 uL against a 65 uL well, so one well per backbone cannot complete even
-a single run -- and nothing said so, because a picklist is about what is DRAWN and never
-about what is LOADED.
+carrying the same recipe and the same headroom. Measured on a real plate, one backbone's 33
+reactions needed 20 + 5 + 47.85 = 72.85 uL against a 65 uL well, so one well per backbone
+could not complete even a single run -- and nothing said so, because a picklist is about
+what is DRAWN and never about what is LOADED.
 """
 
 from __future__ import annotations
@@ -143,7 +142,7 @@ class EchoPolicy:
     #: volumes, as an earlier draft of this file did, silently keeps 2 uL doses in a 1 uL
     #: reaction and runs it at 2x buffer and 2x enzyme.
     #:
-    #: Verified against both of the lab's worksheets, which disagree on reaction volume and
+    #: Verified against both of a bench worksheet, which disagree on reaction volume and
     #: agree on these: at 2 uL the derivation gives buffer 0.200, BsaI 0.120, ligase 0.200
     #: -- the three numbers the 2 uL sheet states -- and at 1 uL it gives the halves the
     #: 1 uL sheet uses. That agreement is also what settles the enzyme-unit question this
@@ -152,8 +151,8 @@ class EchoPolicy:
     buffer_stock_x: float
     #: Units of THE ASSEMBLY ENZYME per uL of reaction -- whichever enzyme the backbone
     #: names. Spelled ``bsai_u_per_ul_rxn`` until the enzyme became a parameter, which was
-    #: a name asserting a fact about every plate that `configs/order/vectors.yaml` already
-    #: contradicted (``MA0001`` is SapI). The unit target is the plate's; the VOLUME that
+    #: a name asserting a fact about every plate that the `backbones:` block already
+    #: contradicted -- a backbone cut with SapI. The unit target is the plate's; the VOLUME that
     #: delivers it is the tube's, via ``reagents.<enzyme>.u_per_ul``.
     assembly_u_per_ul_rxn: float
     t4_ligase_u_per_ul_rxn: float
@@ -212,7 +211,7 @@ class EchoPolicy:
             raise ValueError(
                 f"echo policy has no `reagents.{reagent}.u_per_ul`, so its volume in the "
                 f"master mix cannot be computed. Add the stock activity to "
-                f"`configs/order/echo.yaml` rather than pinning a volume, which would stop "
+                f"the config rather than pinning a volume, which would stop "
                 f"scaling with the reaction.\n"
                 f"If {reagent!r} is an enzyme name, a backbone on this plate is cut with it "
                 f"and no stock is recorded -- which is the refusal working. Dosing it off "
@@ -224,7 +223,7 @@ class EchoPolicy:
         """Every assembly enzyme this config carries a stock activity for.
 
         The reagents block is keyed by the name ``order.enzymes`` uses, which is the same
-        string ``configs/order/vectors.yaml`` gives a backbone -- so this is the set of
+        string the ``backbones:`` block gives a backbone -- so this is the set of
         enzymes a plate could be dosed for, and a vector naming anything else raises in
         ``_stock_u_per_ul`` rather than being dosed off somebody else's stock.
 
@@ -292,14 +291,12 @@ class EchoPolicy:
         """Volume of THIS BACKBONE'S assembly enzyme in one reaction's worth of mix.
 
         **The enzyme is an argument, because it is a property of the vector.**
-        ``configs/order/vectors.yaml`` gives each backbone its own -- ``MA0001`` is SapI
-        today while every other entry is BsaI -- and ``Vector.resolve_enzyme`` is what
-        ``build``, ``assembly``, ``verify`` and ``recode`` actually digest with. This used
-        to be a ``bsai_ul`` property reading a pinned ``bsai_u_per_ul_rxn`` against a pinned
-        ``reagents.bsai_hfv2``, so every mix on the plate was dosed BsaI whatever its
-        backbone was cut with. ``mix_plan`` already splits the mix per backbone, so the
-        grain was right and only the lookup was wrong: a SapI reaction got an enzyme that
-        cannot cut its vector, no colonies, and nothing said so.
+        ``backbones.<code>.enzyme`` gives each backbone its own, and one plate may carry a
+        SapI backbone beside a shelf of BsaI ones. This used to be a ``bsai_ul`` property
+        reading a pinned unit target against a pinned stock, so every mix on the plate was
+        dosed BsaI whatever its backbone was cut with. ``mix_plan`` already splits the mix
+        per backbone, so the grain was right and only the lookup was wrong: a SapI reaction
+        got an enzyme that cannot cut its vector, no colonies, and nothing said so.
 
         The UNIT TARGET is one number for the plate and the VOLUME is not: units per uL of
         reaction is what the reaction wants, and how many uL deliver it is a property of
@@ -489,7 +486,7 @@ class EchoPolicy:
                 f"{policy.min_working_ul:g} uL and only up to {policy.max_working_ul:g} uL. "
                 f"At or below the floor nothing dispenses at all; above the ceiling the "
                 f"well is overfilled. This number is the tube's concentration as well as "
-                f"its load volume, so it is pinned in `configs/order/echo.yaml` rather than "
+                f"its load volume, so it is pinned in the config rather than "
                 f"typed per run: if this plate really wants a different volume, that is a "
                 f"change to make there deliberately. Whether it is enough for "
                 f"{policy.intended_runs} run(s) is decided per well by `verify_picklist`, "
@@ -547,7 +544,7 @@ class EchoPolicy:
         a volume across a droplet boundary.
 
         ``end_correction_da`` (36.04) is the mass of the two free ends a linear duplex has
-        and a circular one does not, and it is here because it is in the lab's worksheet:
+        and a circular one does not, and it is here because it is in a bench worksheet:
         ``(ng/uL * 1e-9) / (bp * 617.96 + 36.04) * 1e15``. On a 423 bp eBlock it moves the
         answer by 0.014%, which is nothing -- it is transcribed anyway because the point of
         this module is to compute what the bench computes, and a constant dropped for being
@@ -798,7 +795,7 @@ class MixWell:
     plate: str = ""
     #: The assembly enzyme this mix carries -- ``""`` for water. **Carried on the well, not
     #: looked up again downstream**: the enzyme is a property of the backbone
-    #: (``configs/order/vectors.yaml``) and this well already knows its backbone, so the
+    #: (the ``backbones:`` block) and this well already knows its backbone, so the
     #: recipe and the instructions read it off the plan rather than re-deriving it. Two
     #: derivations of one fact is what this package keeps finding.
     enzyme: str = ""
@@ -970,7 +967,7 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
     reported.** The volume a mix well must hold is
     ``min_working_ul + mix_headroom_ul + draws``: the plate cannot reach the first, the run
     must not eat into the second, and only the third does any work. On the r09 plate at a
-    2 uL reaction that is 20 + 5 + 47.85 = 72.85 uL for LM1371 against a 65 uL well -- so
+    2 uL reaction that was 20 + 5 + 47.85 = 72.85 uL for one backbone against a 65 uL well -- so
     one well per backbone cannot complete even a single run, and nothing said so, because
     the picklist is about what is DRAWN and never about what is LOADED.
 
@@ -1143,7 +1140,7 @@ def _enzyme_of(enzyme_by_vector: Mapping[str, str], code: str) -> str:
         raise ValueError(
             f"nothing says which assembly enzyme backbone {code!r} is cut with, and the "
             f"mix for it cannot be dosed without one. It is `enzyme:` on that vector in "
-            f"`configs/order/vectors.yaml`; pass it through rather than assuming, because "
+            f"the `backbones:` block; pass it through rather than assuming, because "
             f"the assumption is a mix that cannot cut its own insert.")
     return enzyme
 

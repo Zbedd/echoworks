@@ -48,6 +48,11 @@ that must never be available.
 
 from __future__ import annotations
 
+
+
+from . import echo, enzymes, job, overhangs, plates  # noqa: F401
+
+
 def _version() -> str:
     """The installed version, from the distribution metadata rather than a second literal.
 
@@ -65,5 +70,3 @@ def _version() -> str:
 
 
 __version__ = _version()
-
-from . import echo, enzymes, job, overhangs, plates  # noqa: F401

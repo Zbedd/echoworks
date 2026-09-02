@@ -39,7 +39,7 @@ FIXTURES = Path(__file__).parent / "fixtures" / "r09"
 def policy() -> EchoPolicy:
     """The package's OWN example config.
 
-    It read a consumer's ``configs/order/echo.yaml`` until 2026-09-02, which made this suite
+    It read a consumer's own config until 2026-09-02, which made this suite
     unrunnable anywhere that consumer is absent -- the one thing a package's own tests must
     never be. Caught by trying to run them in isolation, which is the only way that kind of
     leak shows up.
@@ -52,8 +52,8 @@ def _job(policy, **over) -> Job:
     """A minimal two-fragment plate. Every test below breaks exactly one thing about it."""
     base = dict(
         tubes=(Tube("a", "PLATE1", "A1", 600, 20.0), Tube("b", "PLATE1", "A2", 400, 20.0)),
-        reactions=(Reaction("one", "B1", "LM0627", ("a", "b")),),
-        backbones={"LM0627": Backbone("LM0627", "BsaI", 5698, 126.0)},
+        reactions=(Reaction("one", "B1", "pVEC1", ("a", "b")),),
+        backbones={"pVEC1": Backbone("pVEC1", "BsaI", 5698, 126.0)},
         policy=policy, destination_plate="PCR96-1")
     base.update(over)
     return Job(**base)
@@ -64,7 +64,7 @@ def test_a_healthy_job_builds(policy):
     job = _job(policy)
     assert len(job.placements()) == 2
     assert job.destinations() == {"one": "B1"}
-    assert job.enzyme_by_vector() == {"LM0627": "BsaI"}
+    assert job.enzyme_by_vector() == {"pVEC1": "BsaI"}
     assert job.measured is True
 
 
@@ -76,7 +76,7 @@ def test_a_fragment_nothing_names_is_refused(policy):
     reaction still totals its nominal volume because the mix is drawn as the remainder.
     """
     with pytest.raises(JobError, match="which no row of the source sheet names"):
-        _job(policy, reactions=(Reaction("one", "B1", "LM0627", ("a", "typo")),))
+        _job(policy, reactions=(Reaction("one", "B1", "pVEC1", ("a", "typo")),))
 
 
 def test_two_tubes_under_one_name_are_refused(policy):
@@ -98,8 +98,8 @@ def test_two_reactions_in_one_destination_are_refused(policy):
     """Pooling two constructs is a different experiment, and the sequencing result could not
     say which design a colony came from."""
     with pytest.raises(JobError, match="one reaction per well"):
-        _job(policy, reactions=(Reaction("one", "B1", "LM0627", ("a",)),
-                                Reaction("two", "B1", "LM0627", ("b",))))
+        _job(policy, reactions=(Reaction("one", "B1", "pVEC1", ("a",)),
+                                Reaction("two", "B1", "pVEC1", ("b",))))
 
 
 def test_a_reaction_straddling_two_plates_is_refused(policy):

@@ -28,7 +28,7 @@ from echoworks.enzymes import Enzyme  # noqa: E402
 
 
 #: **The package's OWN example, not the repo's config.** This is a test of the package, so it
-#: must run wherever the package does -- and it read `configs/order/echo.yaml` until
+#: must run wherever the package does -- and it read a consumer's own config until
 #: 2026-09-02, which meant the suite silently depended on a file belonging to one particular
 #: consumer. It was only noticed by trying to run this suite with that consumer absent.
 CONFIG = yaml.safe_load(
@@ -156,8 +156,8 @@ def test_a_reaction_with_no_dna_is_reported_and_not_passed_silently():
 
     policy = EchoPolicy.from_mapping(CONFIG)
     job = Job(tubes=(Tube("a", "P", "A1", 400, 20.0),),
-              reactions=(Reaction("x", "B1", "LM0627", ("a",)),),
-              backbones={"LM0627": Backbone("LM0627", "BsaI", 5698, 126.0)},
+              reactions=(Reaction("x", "B1", "pVEC1", ("a",)),),
+              backbones={"pVEC1": Backbone("pVEC1", "BsaI", 5698, 126.0)},
               policy=policy, destination_plate="PCR96-1")
     problems = fidelity.check_job(job, fidelity.enzymes_from_config(CONFIG.get("enzymes")))
     assert any("carry no DNA and were not checked" in p for p in problems), problems

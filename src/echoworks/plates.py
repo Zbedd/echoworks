@@ -43,8 +43,8 @@ FORMATS: Dict[int, Tuple[int, int]] = {96: (8, 12), 384: (16, 24)}
 #: **How many wells a plate TYPE has. The one place a plate's name becomes its geometry.**
 #:
 #: A plate had two representations and nothing reconciled them: `plate_format: 384` in
-#: `configs/order/golden_gate.yaml`, an integer that decided how many source wells
-#: `lay_out` allocated, and `source_plate.type: 384PP` in `configs/order/echo.yaml`, a
+#: a separate layout config, an integer that decided how many source wells
+#: `lay_out` allocated, and `source_plate.type: 384PP` in the config, a
 #: string that carried the working volumes and the ECHO calibration. Set the first to 96
 #: and leave the second and the order laid its eBlocks out across 96 wells while the
 #: reagents went to `P1` -- a well that does not exist on a 96-well plate, on a plate the
@@ -104,10 +104,10 @@ class PlateLayout:
     # target and snaps it to a droplet.
     #
     # `vector_well` modelled a physical well as an ATTRIBUTE OF A VECTOR, and an attribute
-    # may repeat: the r09 plate named well `X` for both LM0627 (C-terminal SNAC-His) and
-    # LM1371 (N-terminal His). Two plasmids cannot share a well, both take AGGA/TTCC ends
-    # so the wrong one still assembles, and the only symptom is a His tag on the wrong
-    # terminus of half the plate. It is gone because the vector is IN THE MASTER MIX -- it
+    # may repeat: on a real plate one well name was given to two different backbones, one
+    # tagged at the C terminus and one at the N terminus. Two plasmids cannot share a well,
+    # both took the same terminal overhangs so the wrong one still assembles, and the only
+    # symptom is a tag on the wrong end of half the plate. It is gone because the vector is IN THE MASTER MIX -- it
     # was never transferred from a well of its own on the bench -- and mix wells are now
     # derived from the set of backbones in hand by `echo.master_mix_wells`, so there is no
     # name to type twice. See that module.
@@ -343,7 +343,7 @@ def picklist_parts(placements: Sequence[Placement],
     platemap and gets the assumption.
 
     ``enzyme_by_vector`` maps each backbone code to the assembly enzyme it is cut with --
-    ``configs/order/vectors.yaml``'s own ``enzyme:``. It is required and has no fallback: the
+    ``backbones.<code>.enzyme``. It is required and has no fallback: the
     mix is made per backbone and dosing every one of them BsaI, which is what a pinned
     ``bsai_u_per_ul_rxn`` did, gives a SapI backbone an enzyme that cannot cut its vector.
 

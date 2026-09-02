@@ -1,7 +1,7 @@
 """Colours, type sizes and geometry for the bench documents, pinned rather than configured.
 
 The repo this package came from renders its campaign figures through a themeable
-``configs/plots.yaml`` -- two modes, thirteen named type roles, a validated loader. That is
+a themeable plot config -- two modes, thirteen named type roles, a validated loader. That is
 right for figures somebody is going to put in a talk, and wrong for these: a plate map and a
 recipe sheet are read at a bench, in a lab, by somebody who did not choose a palette and
 should not have to. So the values below are **transcribed from that config's light mode and
@@ -11,7 +11,7 @@ frozen**, and this module reads no file at all.
 of a value that has one home -- they are a decision that the bench documents look the same in
 every lab that installs this package, taken separately from the decision about what a
 campaign's figures look like. The two can move independently and should. What they must not
-do is *drift silently*: the values here were taken from ``configs/plots.yaml`` at
+do is *drift silently*: the values here were taken from a themeable plot config at
 2026-09-01, and ``tests/test_echo_golden.py`` pins the rendered bytes of both plate maps, so
 a change on either side that would alter a document fails there with the hash.
 

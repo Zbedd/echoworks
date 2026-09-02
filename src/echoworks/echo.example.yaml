@@ -1,17 +1,16 @@
 # Acoustic transfer constants for a Golden Gate order.
 #
-# Transcribed from the lab's ECHO calculator — the "4 Fragments - 2 uL" sheet of the GGA
-# calculations workbook. That sheet is a CALCULATOR AND A BENCH PROTOCOL, not an ECHO
+# Transcribed from a lab ECHO calculator spreadsheet — its four-fragment,
+# 2 uL sheet. That sheet is a CALCULATOR AND A BENCH PROTOCOL, not an ECHO
 # picklist: it computes volumes from lengths and concentrations and lists the mix, the
 # cycling and the transformation. The picklist the instrument actually eats is the
 # `<order>_ECHO.csv` an order writes. This file is where the worksheet's numbers are
 # written down once so the writer stops inventing its own.
 #
-# The workbook is unpublished lab material and is deliberately NOT in the repo, so this
-# file has to stand on its own: every number below carries the arithmetic that reproduces
-# the sheet's own cells, which is what makes the transcription checkable against any future
-# copy rather than trusted. Where a number could not be resolved it is recorded as
-# unresolved rather than guessed — see `glycerol_pct` and `reagents`.
+# That spreadsheet is not shipped with this package, so this file has to stand on its own:
+# every number below carries the arithmetic that reproduces the sheet's own cells, which is
+# what makes the transcription checkable against any copy of it rather than trusted. Where a
+# number could not be resolved it is recorded as unresolved rather than guessed — see `glycerol_pct` and `reagents`.
 #
 # THE NUMBERS THAT MATTER ARE MOLAR, NOT VOLUMETRIC, and that is the whole reason this
 # file exists. The previous arrangement (`plate.insert_volume_nl` in golden_gate.yaml)
@@ -71,7 +70,7 @@ instrument:
 # (`echo.mix_plan`).
 #
 # `type` IS THE PLATE, and since 2026-08-27 that includes its geometry. `plate_format: 384`
-# used to sit in configs/order/golden_gate.yaml deciding how many source wells `lay_out`
+# used to sit in a separate layout config deciding how many source wells `lay_out`
 # allocated, while this string decided the working volumes and the calibration, with nothing
 # reconciling them: set that to 96 and leave this, and the eBlocks were laid out across 96
 # wells while the reagents went to `P1` — a well a 96-well plate does not have. The well
@@ -226,7 +225,7 @@ dosing:
 #     vector_ul = vector_fmol / (ng_per_ul / (bp * da_per_bp + end_correction_da) * 1e6)
 #     water_ul  = mix_ul - buffer_ul - bsai_ul - t4_ligase_ul - vector_ul
 #
-# Checked against the worksheet's own LM0627 column at its 2 uL reaction: 5698 bp at
+# Checked against a reference backbone at a 2 uL reaction: 5698 bp at
 # 179 ng/uL is 50.8 fmol/uL, so 6 fmol is 0.118 uL, and 0.800 - 0.520 - 0.118 = 0.162 uL of
 # water. Both match the sheet exactly, which is what says this decomposition is the sheet's
 # own and not a reading of it.
@@ -238,7 +237,7 @@ master_mix:
   # volume. Pinning the three volumes -- which this file did until 2026-08-16 -- keeps 2 uL
   # doses in a 1 uL reaction and runs it at 2x buffer and 2x enzyme, with nothing saying so.
   #
-  # Checked against BOTH of the lab's worksheets, which disagree on reaction volume and
+  # Checked against BOTH of a bench worksheet, which disagree on reaction volume and
   # agree on these: at 2 uL the derivation gives buffer 0.200, BsaI 0.120, ligase 0.200,
   # the three numbers the 2 uL sheet states; at 1 uL it gives the halves the 1 uL sheet
   # uses. That is also what settles the enzyme-unit question this file used to record as
@@ -250,7 +249,7 @@ master_mix:
 
   # UNITS OF THE ASSEMBLY ENZYME PER uL OF REACTION — whichever enzyme the BACKBONE names.
   # Spelled `bsai_u_per_ul_rxn` until 2026-08-27, which was a name asserting something about
-  # every plate that configs/order/vectors.yaml already contradicts: `MA0001` is SapI. The
+  # every plate on which any backbone is cut with something else -- SapI, say. The
   # old spelling is still read out of a lock and never written back.
   #
   # The mix is made per backbone (`echo.mix_plan`), so the grain was always right and only
@@ -272,8 +271,8 @@ master_mix:
   # 1.477 uL and the glycerol is 10.8%. A pinned percentage cannot follow that; it is
   # derived now (`echo.EchoPolicy.mix_glycerol_pct`).
   #
-  # It is applied, and the units were recoverable after all. In the lab's own workbook
-  # (`ECHO_genscript_2frag_intoELW045`):
+  # It is applied, and the units were recoverable after all. In a bench calculator
+  # a lab ECHO calculator workbook:
   #
   #     D21 = 50*SUM(C18:C19)/SUM(C15:C19)              % glycerol = 50% x enzyme / mix
   #     D25 = 0.49*D21 - 0.008*D21^2                    the correction, in uL
@@ -292,17 +291,17 @@ master_mix:
   glycerol_table_max_pct: 27.5
 
 # KEYED BY THE ENZYME NAME `order.enzymes` USES, which is the same string a backbone names
-# in configs/order/vectors.yaml. That is what lets a vector find its own stock activity
+# in the backbones block. That is what lets a vector find its own stock activity
 # without anything restating which enzyme it is cut with. `bsai_hfv2` — a catalogue name,
 # which joins to nothing — is still read out of a lock written before the rekey.
 #
 # `product` is what a bench document should call it; the key is what the code joins on. They
 # are different strings and only one of them is an identifier.
 #
-# **A BACKBONE WHOSE ENZYME IS NOT HERE IS A REFUSAL, NOT A FALLBACK.** `MA0001` is SapI and
-# there is deliberately no SapI entry: nobody has recorded the stock activity of the tube in
-# this lab's freezer, and a guessed one is an enzyme dose nobody chose that every downstream
-# number reports as ordinary. Order a plate using it and `echo._stock_u_per_ul` names the
+# **A BACKBONE WHOSE ENZYME IS NOT HERE IS A REFUSAL, NOT A FALLBACK.** If a backbone names
+# SapI and there is no SapI entry below, nothing has recorded the stock activity of the tube
+# in your freezer -- and a guessed one is an enzyme dose nobody chose that every downstream
+# number reports as ordinary. Dose a plate with it and `echo._stock_u_per_ul` names the
 # missing line. Add it when there is a real tube with a real concentration.
 reagents:
   BsaI:
@@ -341,8 +340,8 @@ reagents:
 # The backbones this config can dose.
 # ---------------------------------------------------------------------------------------
 # THREE FACTS ABOUT ONE TUBE, IN ONE PLACE. They used to be in three: the concentration
-# here as `dosing.vector_stock_ng_ul`, the assembly enzyme in configs/order/vectors.yaml,
-# and the length in a pinned FASTA under data/vectors/ read through Biopython. That worked
+# here as `dosing.vector_stock_ng_ul`, the assembly enzyme in the backbones block,
+# and the length in a pinned FASTA under a pinned backbone map read through Biopython. That worked
 # only for somebody holding this whole repo -- a lab member with a plasmid and a plate
 # could not describe their own backbone at all, and the numbers that dosed a plate could
 # not be re-derived from the run's lock without also having this repo at the commit the
@@ -364,7 +363,7 @@ reagents:
 # absent: a backbone somebody adds must not inherit another lab's miniprep.
 #
 # **This is the same block an outside lab passes.** For this repo the values are checked
-# against configs/order/vectors.yaml and the pinned maps when a worksheet is built
+# against the backbones block and the pinned maps when a worksheet is built
 # (`order.worksheet.check_backbones`), so vectors.yaml stays the design authority and this
 # is the dosing view of it -- not a second, drifting copy.
 backbones:

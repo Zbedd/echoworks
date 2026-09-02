@@ -1,19 +1,17 @@
 """Overhang algebra: the one place "these two overhangs conflict" is decided.
 
-An overhang is written **sense-strand** here -- the way a vector's name writes it
-(``LM0627_MSG-AGGA-promoter-ccdb-TTCC-SNAC-his``) and the way an eBlock reads left to
-right. That choice is the whole reason this is a module rather than four lines at a call
+An overhang is written **sense-strand** here -- the way a backbone's name usually writes it
+(``<code>_MSG-AGGA-promoter-ccdb-TTCC-tag``) and the way an eBlock reads left to right. That choice is the whole reason this is a module rather than four lines at a call
 site: two Golden Gate ends anneal when their single-stranded overhangs are reverse
 complements, so in sense-strand spelling the junctions ``AGGA`` and ``TCCT`` are *the
 same junction*, and so are ``TTCC`` and ``GGAA``. Stated once, that is obvious. Restated
 at each call site, it is the mistake that ships.
 
-It did ship. ``JohnBercow.py`` picks a fragment's internal overhang from a nine-member
-pool commented "ONLY FOR LM VECTORS!!!", and two of those nine -- ``AGGA`` and ``GGAA``
--- are the LM0627 vector's own two junctions in the two spellings above. Pick either and
-a fragment can ligate into the vector's terminal slot instead of its own; the order
-spreadsheet, the plate map and the cloning instructions all render that as an ordinary
-successful design. ``conflicts`` is the predicate that would have caught it, which is why
+It did ship, in the script this replaces. That one picked a fragment's internal overhang
+from a nine-member pool, and two of those nine -- ``AGGA`` and ``GGAA`` -- were the target
+backbone's own two junctions in the two spellings above. Pick either and a fragment can
+ligate into the backbone's terminal slot instead of its own; the order spreadsheet, the
+plate map and the cloning instructions all render that as an ordinary successful design. ``conflicts`` is the predicate that would have caught it, which is why
 nothing in this package is allowed to compare two overhangs any other way.
 
 Nothing here knows about proteins, enzymes or vectors. It is k-mers and one predicate.
