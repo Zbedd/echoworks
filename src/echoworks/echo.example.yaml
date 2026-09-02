@@ -1,81 +1,41 @@
-# Acoustic transfer constants for a Golden Gate order.
+# echoworks configuration.
 #
-# Transcribed from a lab ECHO calculator spreadsheet — its four-fragment,
-# 2 uL sheet. That sheet is a CALCULATOR AND A BENCH PROTOCOL, not an ECHO
-# picklist: it computes volumes from lengths and concentrations and lists the mix, the
-# cycling and the transformation. The picklist the instrument actually eats is the
-# `<order>_ECHO.csv` an order writes. This file is where the worksheet's numbers are
-# written down once so the writer stops inventing its own.
+# Copy this, fill in `backbones:`, and you are done. Everything else has a working value.
 #
-# That spreadsheet is not shipped with this package, so this file has to stand on its own:
-# every number below carries the arithmetic that reproduces the sheet's own cells, which is
-# what makes the transcription checkable against any copy of it rather than trusted. Where a
-# number could not be resolved it is recorded as unresolved rather than guessed — see `glycerol_pct` and `reagents`.
-#
-# THE NUMBERS THAT MATTER ARE MOLAR, NOT VOLUMETRIC, and that is the whole reason this
-# file exists. The previous arrangement (`plate.insert_volume_nl` in golden_gate.yaml)
-# fixed a total volume per construct and divided it by the fragment count, which is wrong
-# twice: it doses a 300 bp eBlock and a 1476 bp eBlock with the same number of MOLECULES
-# only by accident, and 950/3 is not a whole number of ECHO droplets so a third of the
-# r09 plate could not be dispensed as written. Dose each fragment to a target fmol, then
-# snap to a droplet, and both problems are gone by construction.
+# Each number says what it is and what goes wrong if it is off. Where a value came from a
+# bench calculator, the arithmetic is written beside it so you can check it against yours.
+# Nothing here has a hidden default: if a number is missing the run stops and names it.
 
-# ---------------------------------------------------------------------------------------
+
 # The instrument.
-# ---------------------------------------------------------------------------------------
-# An ECHO does not pipette; it ejects fixed droplets. EVERY TRANSFER VOLUME MUST BE A
-# WHOLE NUMBER OF `droplet_nl`, and a volume that is not one is either refused by the
-# software or silently rounded — the second being the bad outcome, since nothing
-# downstream records that it happened.
 #
-# `fluid_calibration` is the string the ECHO software is set to, and it is a property of
-# the SOURCE PLATE AND ITS CONTENTS together. It is recorded here because the picklist has
-# no column for it: a worksheet run under the wrong calibration transfers a wrong volume
-# and reports success.
+# An ECHO does not pipette, it ejects fixed droplets. Every transfer volume has to be a whole
+# number of them. A volume that is not gets either refused by the software or silently
+# rounded, and rounding is worse, because nothing afterwards records that it happened.
 instrument:
   droplet_nl: 25
+
+  # The string the ECHO software is set to. It depends on the source plate AND what is in it.
+  # The picklist has no column for it, so a run under the wrong calibration moves the wrong
+  # volume and reports success.
   fluid_calibration: 384PP_AQ_BP
 
-# ---------------------------------------------------------------------------------------
-# Plates.
-# ---------------------------------------------------------------------------------------
-# `min_working_ul` is the reason a source well can be unreachable: below it the ECHO's
-# survey finds no usable fluid and skips or errors the transfer. It is NOT a suggestion
-# and it is the number that decides whether a plate can be run twice — see the
-# second-run budget, which is a function of (min_working, max_working, draw per run).
+
+# The source plate: where your DNA sits.
 #
-# The lab's worksheet says min 20 for a master-mix well. Beckman's published figure for
-# the 384PP 2.0 is 15; the larger number is the one used here because it is the one the
-# bench actually loads to, and being wrong in this direction only wastes reagent.
-# `mix_headroom_ul` is what a mix well is left holding when the run finishes, ON TOP of
-# `min_working_ul`. Zero is not a safe target: the last transfer would land exactly on the
-# survey threshold, and a mix a shade under it is a reaction the ECHO skips rather than one
-# it reports. It also absorbs pipetting error in making the mix.
+# `min_working_ul` is the reason a well can be unreachable. Below it the survey finds no
+# usable fluid and the transfer is skipped or errors. It is not a suggestion.
 #
-# It costs nothing but mix, and mix is buffer, enzyme and backbone -- so it is bounded by
-# what a well can hold, not by preference: raising it can force a mix across more wells
-# (see `echo.mix_plan`), and each extra well strands another `min_working_ul`.
+# `mix_headroom_ul` is what a mix well is left holding when the run finishes, on top of the
+# dead volume. Zero is not safe: the last transfer would land exactly on the survey
+# threshold. It also absorbs pipetting error in making the mix. It is a FLOOR, not the final
+# number, because a glycerol-bearing mix cannot be drawn as low as water (see `master_mix`).
 #
-# `mix_headroom_ul` is a FLOOR, not the number a mix well is actually left holding. The mix
-# carries enzyme in 50% glycerol, and a glycerol-bearing fluid cannot be drawn as far down as
-# an aqueous one -- so the real headroom is `max(this, echo.glycerol_dead_ul(mix))`, which at
-# this plate's 16.0% glycerol is 5.79 uL rather than 5. See `master_mix.enzyme_glycerol_pct`.
-# The water well is aqueous and gets this figure unmodified.
+# `reagent_row` is which row the master mix and water go in. `max_reagent_wells` is how far
+# along that row the planner may walk, not how many it will use: a shared plate can have
+# somebody else's tubes in the way, and those are stepped over.
 #
-# `reagent_row` and `max_reagent_wells` USED TO BE MODULE CONSTANTS in `order.echo`. A
-# number in code is a number that never reaches a lock, so an order built when the row was
-# P could not be told from one built when it was O. `max_reagent_wells` is how far along the
-# row the planner may walk, NOT how many wells it may end up using: a shared plate can have
-# another lab's tubes sitting in the reagent row, and those are stepped over
-# (`echo.mix_plan`).
-#
-# `type` IS THE PLATE, and since 2026-08-27 that includes its geometry. `plate_format: 384`
-# used to sit in a separate layout config deciding how many source wells `lay_out`
-# allocated, while this string decided the working volumes and the calibration, with nothing
-# reconciling them: set that to 96 and leave this, and the eBlocks were laid out across 96
-# wells while the reagents went to `P1` — a well a 96-well plate does not have. The well
-# count now comes from `plates.SOURCE_PLATE_FORMATS`, keyed by this string, and a layout
-# still naming a disagreeing `plate_format` is refused rather than ignored.
+# `type` is the plate, and that includes its geometry. The well count comes from this string.
 source_plate:
   type: 384PP
   min_working_ul: 20
@@ -84,322 +44,152 @@ source_plate:
   reagent_row: P
   max_reagent_wells: 12
 
-  # THERE IS NO `min_resuspension_ul` HERE, and its absence is the point. It was 30 — a
-  # chosen number standing in for a derivable one. What a tube must hold to survive
-  # `dosing.intended_runs` is `min_working_ul + intended_runs * that well's draw per run`,
-  # and the draw is a property of the PLATE: it falls out of the fragment lengths and the
-  # delivered concentrations, neither of which this file can see. `echo.verify_picklist`
-  # computes it per well against the emitted rows and names the volume to resuspend into.
-  #
-  # What is bounded here is only what the plate imposes whatever is on it: strictly above
-  # `min_working_ul` (at or below it, the ECHO surveys every eBlock well as empty and the
-  # plate dispenses nothing) and at most `max_working_ul` (above it the well is overfilled —
-  # the failure that cost another group a run, 66 uL of TE into a 65 uL well).
 
-# The destination is a 96-well PCR plate whatever the source format is: an order of 384
-# synthesised fragments is nothing like 384 reactions.
-#
-# `type` is the authority for its geometry too. `order.plates` carried a
-# `DESTINATION_FORMAT = 96` module constant beside this string and the constant won, so a
-# config naming a 384-well reaction plate still refused the 97th construct. The well count
-# comes from `plates.DESTINATION_PLATE_FORMATS` now, keyed by this.
-#
-# `reaction_ul` USED TO LIVE HERE and is now under `dosing:`, because `insert_fmol` derives
-# from it (`=6*$B$12`). Beside the plate type it reads as a property of the vessel, so a
-# reader changing the destination plate has no reason to expect the molar dose to move with
-# it — and it does.
+# The reaction plate. A 384-well source plate does not imply 384 reactions.
 destination_plate:
   type: PCR96
 
-# ---------------------------------------------------------------------------------------
+
 # Dosing.
-# ---------------------------------------------------------------------------------------
-# `da_per_bp` is the average molecular weight of a base pair used to turn ng/uL into
-# fmol/uL. 617.96 rather than the round 650 because it is what the worksheet uses, and the
-# two differ by 5% — enough to move a volume across a droplet boundary. Verified: every
-# one of the worksheet's own four eBlocks and its vector round-trip to its stated fmol/uL
-# and uL with this constant.
-#
-# `insert_fmol` is PER FRAGMENT, not per construct. Each eBlock of a four-piece construct
-# gets its own 12 fmol, so a construct's insert volume grows with its fragment count.
-# `vector_fmol` is per reaction. The ratio is the worksheet's "aim for 2 (2 Insert : 1
-# vector) molar ratio".
-#
-# `eblock_stock_ng_ul` is the resuspension the bench standardises on. It is a default and
-# a real order should carry the measured concentration per tube where it has one: an
-# eBlock resuspended to half this is dosed at half the molecules and nothing says so.
 dosing:
-  # EXACT, not nominal: every reaction lands on this to the droplet. The mix is drawn as
-  # `reaction_ul - padded insert`, and the padded insert is one number for the whole plate
-  # (`echo.pad_target_nl`), so the mix draw is constant and buffer and enzyme are constant
-  # with it. Before padding, the mix draw varied 1.09x-2.22x across the r09 plate while
-  # every reaction still hit its total — which is what made it invisible.
+  # Exact, not nominal. Every reaction lands on this to the droplet.
   #
-  # 2 uL. Everything in the mix scales with this number, so changing it is a real change and
-  # not a unit conversion — see `master_mix` below.
-  #
-  # It also sets how coarse the droplet quantisation is RELATIVE to the dose. At 1 uL the
-  # fragment volumes are 50-275 nL and a 25 nL droplet rounds them to within -15.2%/+16.6%
-  # of their fmol target; at 2 uL they are 100-550 nL and the same droplet is half as coarse.
+  # Everything in the master mix scales with this number, so changing it is a real change and
+  # not a unit conversion. It also sets how coarse the droplet is relative to the dose: at
+  # 1 uL the fragment volumes are 50-275 nL and a 25 nL droplet rounds them to within about
+  # 15% of target; at 2 uL they are twice that and the droplet is half as coarse.
   reaction_ul: 2.0
 
+  # Average molecular weight of a base pair. 617.96 rather than the round 650: they differ by
+  # 5%, which is enough to move a volume across a droplet boundary.
   da_per_bp: 617.96
-  # The mass of the two free ends a LINEAR duplex has. The worksheet's own formula is
-  # `(ng/uL * 1e-9) / (bp * 617.96 + 36.04) * 1e15`. Worth 0.014% on a 423 bp eBlock, i.e.
-  # nothing — transcribed anyway, because a constant dropped for being small is a
-  # difference nobody can account for later.
+
+  # The mass of the two free ends a linear duplex has and a circular one does not. Worth
+  # 0.014% on a 423 bp fragment, which is nothing. It is here because dropping a constant for
+  # being small leaves a difference nobody can account for later.
   end_correction_da: 36.04
 
-  # PER uL OF REACTION, not per fragment outright. The worksheet says `=6*$B$12`, so a
-  # 2 uL reaction doses 12 fmol of each fragment. Pinning the 12 would pin an answer:
-  # change `reaction_ul` and the concentration would silently move with it, which is the
-  # one thing a molar dose exists to hold constant.
+  # Fmol of each fragment PER uL OF REACTION, so the dose scales with the reaction. At 6.0
+  # and a 2 uL reaction every fragment gets 12 fmol.
+  #
+  # Per FRAGMENT, not per reaction: each piece of a four-part construct gets its own 12 fmol,
+  # so a construct's total insert volume grows with its fragment count.
   insert_fmol_per_ul_rxn: 6.0
 
-  # Insert:vector molar ratio — the worksheet's "aim for 2 (2 Insert : 1 vector)".
+  # Insert to vector molar ratio. The backbone gets `insert_fmol / vector_ratio`.
   vector_ratio: 2.0
 
-  # WHAT THE BENCH RESUSPENDS TO, ASSUMED AND NOT MEASURED. Decided 2026-08-16: no
-  # per-tube quantification, so this number is the whole basis of every insert volume and
-  # nothing verifies it. An eBlock that came in at half this is dosed at half the molecules
-  # and every downstream number reports as ordinary.
-  #
-  # `plates.picklist` takes a `concentrations` map for the day that changes; it has no
-  # caller by decision rather than by omission.
+  # What a tube is assumed to be at when nothing measured it. Used only for tubes whose sheet
+  # row carries no concentration. A tube that came in at half this is dosed at half the
+  # molecules and every downstream number still looks ordinary, so prefer a measurement.
   eblock_stock_ng_ul: 20.0
 
-  # `vector_stock_ng_ul` USED TO BE HERE and is now `backbones:` at the bottom of this
-  # file, carrying the enzyme and the length beside the concentration. See that block.
-
-  # How many times the plate is expected to be run from one fill. Used only by the
-  # sufficiency check -- it never changes a transfer, it changes whether a plate that
-  # cannot be run that many times is refused.
+  # How much TE each tube is resuspended into. ONE number, used twice: it turns a vendor
+  # yield into ng/uL, and it is the volume the sufficiency check and the plate map report.
   #
-  # Four. A synthesised plate is the expensive, slow thing in this loop and a reaction draws
-  # a fraction of a uL from each tube, so what limits re-use is the dead volume the ECHO
-  # cannot reach and not the DNA: at r09's draws, four passes want
-  # 20 + 4 x 2.1 = 28.4 uL in a tube resuspended into 40. Raising this can only ever make
-  # the sufficiency check refuse a plate it would otherwise have blessed, which is the
-  # direction to be wrong in.
-  intended_runs: 4
-
-  # HOW MUCH TE EACH eBLOCK IS RESUSPENDED INTO. **One number, and it is not a per-run
-  # flag.** It used to be two: `eblock_load_ul` here, read only by the sufficiency check and
-  # the plate map, and a `--resuspension-ul` on the driver that turned the platemap's yield
-  # into ng/uL and therefore set every transfer volume on the plate. They are the same
-  # physical quantity -- the uL of fluid in an eBlock well -- and nothing compared them, so
-  # `--resuspension-ul 25` dosed a plate for 25 uL while every check and every document
-  # still said 40, and `--resuspension-ul 15` was accepted although 15 uL is below
-  # `source_plate.min_working_ul` and would have had the instrument draw nothing from any
-  # eBlock well on the plate.
-  #
-  # Pinned here rather than typed per run BECAUSE a plate that needs a different volume is
-  # a plate whose numbers have moved, and the run should stop and say so rather than quietly
-  # redose. `echo.EchoPolicy` refuses anything outside what the plate can physically hold --
-  # strictly above `source_plate.min_working_ul`, at most `source_plate.max_working_ul` --
-  # when the policy is built, in front of whoever is preparing the plate rather than at the
-  # instrument. Whether it is ENOUGH for `intended_runs` is a question about this plate's
-  # draws and is answered per well by `echo.verify_picklist`.
+  # Bounded by what the plate can hold, checked when the config is read rather than at the
+  # instrument. At or below `min_working_ul` nothing dispenses at all; above `max_working_ul`
+  # the well is overfilled.
   resuspension_ul: 40.0
 
-# ---------------------------------------------------------------------------------------
-# The master mix — and where the vector actually lives.
-# ---------------------------------------------------------------------------------------
-# THE VECTOR IS IN THE MASTER MIX. It is not transferred from a hand-loaded well of its
-# own, which is what `plate.vector_well` in golden_gate.yaml assumed and why that key could
-# name one well for two different backbones without anything noticing.
+  # How many times you expect to run this plate from one fill. Read only by the sufficiency
+  # check, which works out per well whether `resuspension_ul` is enough for that many passes
+  # against what the picklist actually draws. Raising it can only make a plate be refused
+  # that would otherwise pass, which is the direction to be wrong in.
+  intended_runs: 4
+
+
+# The master mix.
 #
-# ONE MIX PER BACKBONE — three on the r09 plate, not one per distinct insert total (ten).
-# That is possible only because every construct is padded with water to the same insert
-# volume first; without padding a single mix cannot serve constructs that draw different
-# volumes from it. The choice matters in reagent rather than in correctness: each extra mix
-# well strands `min_working_ul` of enzyme it can never reach, so ten mixes cost ~30 uL of
-# BsaI in dead volume against ~9 uL for three.
+# The backbone lives here. It is not transferred from a hand-loaded well of its own.
 #
-# Only the three fixed components are configured, and they are configured as RATIOS rather
-# than volumes (see below). `vector_ul` and `water_ul` are derived per backbone and must not
-# be pinned — the vector volume is `vector_fmol` divided by that backbone's own fmol/uL,
-# which depends on its length and its miniprep concentration, and water makes up the
-# balance to the mix volume:
+# One mix per backbone, which is possible only because every reaction is padded with water to
+# the same insert volume first. Without padding a single mix cannot serve reactions that draw
+# different volumes from it. Each extra mix well strands another `min_working_ul` of enzyme
+# that can never be reached, so fewer is better.
+#
+# Only the fixed components are configured, and as RATIOS rather than volumes. Pinning them
+# as volumes keeps 2 uL doses in a 1 uL reaction and runs it at double buffer and double
+# enzyme, with nothing saying so. Vector and water are derived per backbone:
 #
 #     vector_ul = vector_fmol / (ng_per_ul / (bp * da_per_bp + end_correction_da) * 1e6)
-#     water_ul  = mix_ul - buffer_ul - bsai_ul - t4_ligase_ul - vector_ul
-#
-# Checked against a reference backbone at a 2 uL reaction: 5698 bp at
-# 179 ng/uL is 50.8 fmol/uL, so 6 fmol is 0.118 uL, and 0.800 - 0.520 - 0.118 = 0.162 uL of
-# water. Both match the sheet exactly, which is what says this decomposition is the sheet's
-# own and not a reading of it.
-# ---------------------------------------------------------------------------------------
+#     water_ul  = mix_ul - buffer_ul - enzyme_ul - ligase_ul - vector_ul
 master_mix:
-  # THE FIXED COMPONENTS ARE PROPORTIONAL TO THE REACTION AND ARE NOT WRITTEN AS VOLUMES.
-  # The worksheet computes buffer as `=B9/10` and each enzyme as
-  # `=(units per uL of reaction / stock activity) * B9`, all in terms of B9, the reaction
-  # volume. Pinning the three volumes -- which this file did until 2026-08-16 -- keeps 2 uL
-  # doses in a 1 uL reaction and runs it at 2x buffer and 2x enzyme, with nothing saying so.
-  #
-  # Checked against BOTH of a bench worksheet, which disagree on reaction volume and
-  # agree on these: at 2 uL the derivation gives buffer 0.200, BsaI 0.120, ligase 0.200,
-  # the three numbers the 2 uL sheet states; at 1 uL it gives the halves the 1 uL sheet
-  # uses. That is also what settles the enzyme-unit question this file used to record as
-  # unresolved -- the "Units / rxn" column is per uL of REACTION, so 1.2 is 2.4 U in 2 uL.
-  #
-  # There is no `total_ul`. The mix volume is `reaction_ul` minus the padded insert, so it
-  # is a property of the plate rather than a constant; see `echo.master_mix_recipe`.
-  buffer_stock_x: 10          # 10x T4 ligase buffer -> reaction_ul / 10
+  # 10x buffer, so buffer is reaction_ul / 10.
+  buffer_stock_x: 10
 
-  # UNITS OF THE ASSEMBLY ENZYME PER uL OF REACTION — whichever enzyme the BACKBONE names.
-  # Spelled `bsai_u_per_ul_rxn` until 2026-08-27, which was a name asserting something about
-  # every plate on which any backbone is cut with something else -- SapI, say. The
-  # old spelling is still read out of a lock and never written back.
-  #
-  # The mix is made per backbone (`echo.mix_plan`), so the grain was always right and only
-  # the lookup was wrong — every mix on the plate was dosed BsaI whatever its vector was cut
-  # with, which for a SapI backbone is an enzyme that cannot cut its own vector: no
-  # colonies, and indistinguishable from a bad ligation. The unit TARGET below is one number
-  # for the plate; the VOLUME that delivers it comes from that enzyme's own stock activity
-  # in `reagents:`.
+  # Units of the assembly enzyme per uL of REACTION, whichever enzyme the backbone names.
+  # The unit target is one number for the plate; the volume that delivers it depends on that
+  # enzyme's own stock activity in `reagents:`.
   assembly_u_per_ul_rxn: 1.2
   t4_ligase_u_per_ul_rxn: 40
 
-  # WHAT FRACTION OF EACH ENZYME STOCK IS GLYCEROL. NEB ships both of these in 50%.
+  # What fraction of each enzyme stock is glycerol. NEB ships both of these in 50%.
   #
-  # This replaces a `glycerol_pct: 20.0` that was the ANSWER rather than the input, and was
-  # the answer to a different plate: 20% is what 0.320 uL of enzyme makes of a 0.8 uL mix,
-  # which is the lab worksheet's mix. Ours is 1.000 uL and is 16.0%. The mix volume is
-  # `reaction_ul` minus the padded insert, so it is a property of the plate and moves with
-  # the eBlock concentrations -- at a 15 uL resuspension of this same order the mix is
-  # 1.477 uL and the glycerol is 10.8%. A pinned percentage cannot follow that; it is
-  # derived now (`echo.EchoPolicy.mix_glycerol_pct`).
+  # This is the INPUT to the glycerol correction, not its output. The mix's own glycerol
+  # percentage is derived, because the mix volume is a property of the plate: the same order
+  # at a 15 uL resuspension has a 1.477 uL mix at 10.8% glycerol, and at 40 uL a 1.000 uL mix
+  # at 16.0%. A pinned percentage describes one plate and is quietly wrong about the next.
   #
-  # It is applied, and the units were recoverable after all. In a bench calculator
-  # a lab ECHO calculator workbook:
+  # It decides how much extra a mix well must hold for its last draw to still be reachable:
   #
-  #     D21 = 50*SUM(C18:C19)/SUM(C15:C19)              % glycerol = 50% x enzyme / mix
-  #     D25 = 0.49*D21 - 0.008*D21^2                    the correction, in uL
-  #     D12 = (20+D25)*ROUNDUP(C12/(65-20-D25),0)+C12   added to each well's DEAD VOLUME
+  #     extra_dead_uL = 0.49 * g - 0.008 * g^2
   #
-  # So it is uL, it is per mix well, and it never touches a transfer -- it is how much more
-  # mix has to be in the well for the last draw to still be reachable. `D12` consults `D25`
-  # directly, which is what settles the old note here that "nothing in either workbook
-  # consults it".
+  # It never changes a transfer volume.
   enzyme_glycerol_pct: 50.0
 
-  # The upper edge of the lab's correction table. The quadratic above turns over at
-  # g = 30.6% and then DECLINES, which is an artefact of fitting rather than anything
-  # physical, so extrapolating past the table would hand back a smaller correction for a
-  # more viscous mix. `echo.glycerol_dead_ul` refuses above this instead.
+  # The upper edge of the correction table above. The quadratic turns over at 30.6% and then
+  # declines, which is an artefact of the fit, so anything past this is refused rather than
+  # extrapolated. Otherwise a thicker mix would be given a smaller dead volume.
   glycerol_table_max_pct: 27.5
 
-# KEYED BY THE ENZYME NAME `order.enzymes` USES, which is the same string a backbone names
-# in the backbones block. That is what lets a vector find its own stock activity
-# without anything restating which enzyme it is cut with. `bsai_hfv2` — a catalogue name,
-# which joins to nothing — is still read out of a lock written before the rekey.
+
+# Your enzyme stocks, keyed by the name a backbone uses.
 #
-# `product` is what a bench document should call it; the key is what the code joins on. They
-# are different strings and only one of them is an identifier.
+# A backbone naming an enzyme that is not here is refused. A guessed stock activity is an
+# enzyme dose nobody chose, and every downstream number reports it as ordinary.
 #
-# **A BACKBONE WHOSE ENZYME IS NOT HERE IS A REFUSAL, NOT A FALLBACK.** If a backbone names
-# SapI and there is no SapI entry below, nothing has recorded the stock activity of the tube
-# in your freezer -- and a guessed one is an enzyme dose nobody chose that every downstream
-# number reports as ordinary. Dose a plate with it and `echo._stock_u_per_ul` names the
-# missing line. Add it when there is a real tube with a real concentration.
+# `product` is what to call it on a bench document. The key is what the code joins on.
 reagents:
   BsaI:
     product: BsaI-HFv2
     neb: R3733L
     u_per_ul: 20
-    worksheet_u_per_rxn: 1.2
   t4_ligase:
     neb: M0202L
     u_per_ul: 400
-    worksheet_u_per_rxn: 40
 
-# ---------------------------------------------------------------------------------------
-# Cycling is NOT here, and this note is what is left of it.
-# ---------------------------------------------------------------------------------------
-# There was a `cycling:` block: assemble 20 min at 37 °C, inactivate 5 min at 60 °C. It was
-# added because the incubation was recorded nowhere, which was a real gap — and it was
-# filled in the wrong place.
-#
-# Nothing in this file's job reads it. Every other number here is a transfer constant: it
-# doses a fragment, sizes a mix, or decides a refusal. The incubation does none of those.
-# The ECHO never sees it; a person sets a block by hand and walks away.
-#
-# And a single value could not be right anyway. This is a plate-wide config, and the SOP's
-# incubation is per construct: 20 minutes for a single insert, hours for a multi-fragment
-# assembly. The r09 plate carries 1-, 3- and 4-fragment constructs at once, so the 20 above
-# was correct for 7 of its 37 reactions and roughly a twelfth of the time the other 30
-# needed. It read as a decided parameter and was a wrong answer with a lock entry.
-#
-# So the incubation is rendered into each plate's cloning instructions from that plate's own
-# fragment counts, against the SOP's ladder — `write._incubation_section`. `EchoPolicy`
-# still accepts a `cycling:` block out of an old lock and drops it, so a plate placed before
-# this can still have a worksheet built.
 
-# ---------------------------------------------------------------------------------------
-# The backbones this config can dose.
-# ---------------------------------------------------------------------------------------
-# THREE FACTS ABOUT ONE TUBE, IN ONE PLACE. They used to be in three: the concentration
-# here as `dosing.vector_stock_ng_ul`, the assembly enzyme in the backbones block,
-# and the length in a pinned FASTA under a pinned backbone map read through Biopython. That worked
-# only for somebody holding this whole repo -- a lab member with a plasmid and a plate
-# could not describe their own backbone at all, and the numbers that dosed a plate could
-# not be re-derived from the run's lock without also having this repo at the commit the
-# lock was written against, which defeats the point of writing a lock at all.
+# YOUR BACKBONES. Nothing doses until this block names them.
 #
-# ALL THREE ARE MASTER-MIX TERMS AND NOTHING ELSE. `enzyme` selects that backbone's stock
-# activity from `reagents:` below; `bp` and `ng_per_ul` decide how much of the mix is
-# vector and how much is water:
+#   enzyme      which Type IIS enzyme cuts it. must be a key of `enzymes:` below
+#   bp          its length, for the fmol of vector the mix needs
+#   ng_per_ul   your miniprep, nanodropped
 #
-#     vector_ul = vector_fmol / (ng_per_ul / (bp * da_per_bp + end_correction_da) * 1e6)
-#     water_ul  = mix_ul - buffer_ul - enzyme_ul - ligase_ul - vector_ul
+# `null` means NOT MEASURED, and using that backbone stops the run. It is not a fallback: the
+# number decides the vector and water split in every mix well and changes no transfer volume,
+# so a wrong one is invisible in the picklist. There is deliberately no `default:` entry, so
+# that a backbone added here cannot inherit somebody else's prep.
 #
-# NONE OF THEM MOVES A TRANSFER VOLUME. Every row of the ECHO file is byte-identical
-# whatever they say -- only the recipe changes -- which is precisely why a wrong value here
-# is invisible and why `null` is a refusal rather than a default.
-#
-# `null` means NOT MEASURED, and using that backbone stops the run in front of whoever is
-# preparing it (`echo.EchoPolicy._backbone`). `default:` is accepted and is deliberately
-# absent: a backbone somebody adds must not inherit another lab's miniprep.
-#
-# **This is the same block an outside lab passes.** For this repo the values are checked
-# against the backbones block and the pinned maps when a worksheet is built
-# (`order.worksheet.check_backbones`), so vectors.yaml stays the design authority and this
-# is the dosing view of it -- not a second, drifting copy.
+# Delete the example and put your own in.
 backbones:
-  # YOUR BACKBONES. Nothing doses until this block names them.
-  #
-  #   enzyme      which Type IIS enzyme cuts it -- must be a key of `enzymes:` below
-  #   bp          its length, for the fmol of vector the mix needs
-  #   ng_per_ul   your miniprep, nanodropped
-  #
-  # `null` means NOT MEASURED and is a refusal when that backbone is used, never a
-  # fallback: the number decides the vector/water split in every mix well and changes no
-  # transfer volume, so a wrong one is invisible in the picklist. There is deliberately no
-  # `default:` -- a backbone added here must not inherit somebody else's prep.
-  #
-  # EXAMPLE. Delete it and put your own in.
   MY_VECTOR: {enzyme: BsaI, bp: 5698, ng_per_ul: null}
 
-# ---------------------------------------------------------------------------------------
-# Type IIS enzymes, and the optional assembly check.
-# ---------------------------------------------------------------------------------------
-# AN ENZYME IS A FACT ABOUT SOMEBODY'S FREEZER AS MUCH AS ABOUT THE WORLD, so it is
-# declared here rather than only compiled in. `echoworks` ships BsaI and SapI; a lab using
-# BsmBI or BbsI adds an entry below instead of waiting for a release, and a name repeated
-# here REPLACES the shipped one -- which is how a corrected geometry takes effect without a
-# fork. Every value reaches the run's lock, so a plate cut by a redefined enzyme says so.
+
+# Type IIS enzymes.
+#
+# The package ships BsaI and SapI. Add one here and it is available immediately; repeat a
+# shipped name and yours replaces it. Every value reaches the run lock, so a plate cut by a
+# redefined enzyme says so.
 #
 #   recognition  the site, sense strand
-#   spacer       bases between the end of the site and the cut on the strand carrying it
-#                -- the `1` in BsaI's GGTCTC(1/5)
-#   overhang     HOW MANY BASES the overhang is: the difference between the two numbers in
-#                that notation. THREE for SapI, FOUR for BsaI, and never assumed. Code that
-#                hard-codes 4 builds SapI junctions one base too long, takes its adapters
-#                from the right table and its split from the wrong one, and nothing
-#                compares them.
-#   adapter5/3   the flanking pad that presents the site to the enzyme. Optional here; it
-#                is only used when DESIGNING a fragment, never when checking one.
+#   spacer       bases between the end of the site and the cut on the strand carrying it.
+#                the 1 in BsaI's GGTCTC(1/5)
+#   overhang     HOW MANY BASES the overhang is. the difference between the two numbers in
+#                that notation. THREE for SapI, FOUR for BsaI, and never assumed: code that
+#                hard-codes 4 builds SapI junctions one base too long
+#   adapter5/3   the flanking pad that presents the site to a fragment. optional, and used
+#                only when designing a fragment, never when checking one
 enzymes:
   BsaI:
     recognition: GGTCTC
@@ -414,20 +204,15 @@ enzymes:
     adapter5: atactacGCTCTTCa
     adapter3: tGAAGAGCgtagtat
 
-# THE ONE-POT ASSEMBLY CHECK. Off by default and named in the lock either way, because a
-# check that silently did not run is worse than one that was never written.
+
+# The optional assembly check, also reachable as `echoworks build --check-assembly`.
 #
-# `enzyme:` is which enzyme the one-pot reaction is cut with, and it is stated here rather
-# than inferred so that a plate can be checked before its backbones are pinned down. Leave
-# it null to use each backbone's own `backbones.<code>.enzyme`, which is the right answer
-# whenever a plate carries two backbones cut with two different enzymes -- `echo.mix_plan`
-# already makes one mix each for exactly that reason.
+# It digests every fragment and checks the pieces form one circle. It needs sequences on your
+# source sheet. Off by default, and the run lock records which it was, because a check that
+# silently did not run is worse than one that was never written.
 #
-# What it checks: every fragment digests once per strand, no two ends on one reaction are
-# the same junction, and the pieces ligate in the order the recipe names. What it does NOT
-# check is ligation FIDELITY between similar overhangs -- that needs a vendor matrix this
-# package does not ship. See `echoworks/fidelity.py`.
+# `enzyme: null` uses each backbone's own, which is right when a plate carries backbones cut
+# with different enzymes.
 fidelity:
   enabled: false
   enzyme: null
-
