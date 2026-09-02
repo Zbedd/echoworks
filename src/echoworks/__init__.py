@@ -48,6 +48,22 @@ that must never be available.
 
 from __future__ import annotations
 
-__version__ = "0.1.0.dev0"
+def _version() -> str:
+    """The installed version, from the distribution metadata rather than a second literal.
+
+    A hand-written ``__version__`` beside a ``version =`` in ``pyproject.toml`` is two
+    statements of one fact, and the one that ends up in a run lock is whichever the code
+    reads. Falls back only when the package is being run from a source tree that was never
+    installed, and says so rather than inventing a number.
+    """
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("echoworks")
+    except PackageNotFoundError:  # pragma: no cover - only in an uninstalled source tree
+        return "0+unknown"
+
+
+__version__ = _version()
 
 from . import echo, enzymes, job, overhangs, plates  # noqa: F401
