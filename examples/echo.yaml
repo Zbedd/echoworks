@@ -1,0 +1,218 @@
+# echoworks configuration.
+#
+# Copy this, fill in `backbones:`, and you are done. Everything else has a working value.
+#
+# Each number says what it is and what goes wrong if it is off. Where a value came from a
+# bench calculator, the arithmetic is written beside it so you can check it against yours.
+# Nothing here has a hidden default: if a number is missing the run stops and names it.
+
+
+# The instrument.
+#
+# An ECHO does not pipette, it ejects fixed droplets. Every transfer volume has to be a whole
+# number of them. A volume that is not gets either refused by the software or silently
+# rounded, and rounding is worse, because nothing afterwards records that it happened.
+instrument:
+  droplet_nl: 25
+
+  # The string the ECHO software is set to. It depends on the source plate AND what is in it.
+  # The picklist has no column for it, so a run under the wrong calibration moves the wrong
+  # volume and reports success.
+  fluid_calibration: 384PP_AQ_BP
+
+
+# The source plate: where your DNA sits.
+#
+# `min_working_ul` is the reason a well can be unreachable. Below it the survey finds no
+# usable fluid and the transfer is skipped or errors. It is not a suggestion.
+#
+# `mix_headroom_ul` is what a mix well is left holding when the run finishes, on top of the
+# dead volume. Zero is not safe: the last transfer would land exactly on the survey
+# threshold. It also absorbs pipetting error in making the mix. It is a FLOOR, not the final
+# number, because a glycerol-bearing mix cannot be drawn as low as water (see `master_mix`).
+#
+# `reagent_row` is which row the master mix and water go in. `max_reagent_wells` is how far
+# along that row the planner may walk, not how many it will use: a shared plate can have
+# somebody else's tubes in the way, and those are stepped over.
+#
+# `type` is the plate, and that includes its geometry. The well count comes from this string.
+source_plate:
+  type: 384PP
+  min_working_ul: 20
+  max_working_ul: 65
+  mix_headroom_ul: 5
+  reagent_row: P
+  max_reagent_wells: 12
+
+
+# The reaction plate. A 384-well source plate does not imply 384 reactions.
+destination_plate:
+  type: PCR96
+
+
+# Dosing.
+dosing:
+  # Exact, not nominal. Every reaction lands on this to the droplet.
+  #
+  # Everything in the master mix scales with this number, so changing it is a real change and
+  # not a unit conversion. It also sets how coarse the droplet is relative to the dose: at
+  # 1 uL the fragment volumes are 50-275 nL and a 25 nL droplet rounds them to within about
+  # 15% of target; at 2 uL they are twice that and the droplet is half as coarse.
+  reaction_ul: 2.0
+
+  # Average molecular weight of a base pair. 617.96 rather than the round 650: they differ by
+  # 5%, which is enough to move a volume across a droplet boundary.
+  da_per_bp: 617.96
+
+  # The mass of the two free ends a linear duplex has and a circular one does not. Worth
+  # 0.014% on a 423 bp fragment, which is nothing. It is here because dropping a constant for
+  # being small leaves a difference nobody can account for later.
+  end_correction_da: 36.04
+
+  # Fmol of each fragment PER uL OF REACTION, so the dose scales with the reaction. At 6.0
+  # and a 2 uL reaction every fragment gets 12 fmol.
+  #
+  # Per FRAGMENT, not per reaction: each piece of a four-part construct gets its own 12 fmol,
+  # so a construct's total insert volume grows with its fragment count.
+  insert_fmol_per_ul_rxn: 6.0
+
+  # Insert to vector molar ratio. The backbone gets `insert_fmol / vector_ratio`.
+  vector_ratio: 2.0
+
+  # What a tube is assumed to be at when nothing measured it. Used only for tubes whose sheet
+  # row carries no concentration. A tube that came in at half this is dosed at half the
+  # molecules and every downstream number still looks ordinary, so prefer a measurement.
+  eblock_stock_ng_ul: 20.0
+
+  # How much TE each tube is resuspended into. ONE number, used twice: it turns a vendor
+  # yield into ng/uL, and it is the volume the sufficiency check and the plate map report.
+  #
+  # Bounded by what the plate can hold, checked when the config is read rather than at the
+  # instrument. At or below `min_working_ul` nothing dispenses at all; above `max_working_ul`
+  # the well is overfilled.
+  resuspension_ul: 40.0
+
+  # How many times you expect to run this plate from one fill. Read only by the sufficiency
+  # check, which works out per well whether `resuspension_ul` is enough for that many passes
+  # against what the picklist actually draws. Raising it can only make a plate be refused
+  # that would otherwise pass, which is the direction to be wrong in.
+  intended_runs: 4
+
+
+# The master mix.
+#
+# The backbone lives here. It is not transferred from a hand-loaded well of its own.
+#
+# One mix per backbone, which is possible only because every reaction is padded with water to
+# the same insert volume first. Without padding a single mix cannot serve reactions that draw
+# different volumes from it. Each extra mix well strands another `min_working_ul` of enzyme
+# that can never be reached, so fewer is better.
+#
+# Only the fixed components are configured, and as RATIOS rather than volumes. Pinning them
+# as volumes keeps 2 uL doses in a 1 uL reaction and runs it at double buffer and double
+# enzyme, with nothing saying so. Vector and water are derived per backbone:
+#
+#     vector_ul = vector_fmol / (ng_per_ul / (bp * da_per_bp + end_correction_da) * 1e6)
+#     water_ul  = mix_ul - buffer_ul - enzyme_ul - ligase_ul - vector_ul
+master_mix:
+  # 10x buffer, so buffer is reaction_ul / 10.
+  buffer_stock_x: 10
+
+  # Units of the assembly enzyme per uL of REACTION, whichever enzyme the backbone names.
+  # The unit target is one number for the plate; the volume that delivers it depends on that
+  # enzyme's own stock activity in `reagents:`.
+  assembly_u_per_ul_rxn: 1.2
+  t4_ligase_u_per_ul_rxn: 40
+
+  # What fraction of each enzyme stock is glycerol. NEB ships both of these in 50%.
+  #
+  # This is the INPUT to the glycerol correction, not its output. The mix's own glycerol
+  # percentage is derived, because the mix volume is a property of the plate: the same order
+  # at a 15 uL resuspension has a 1.477 uL mix at 10.8% glycerol, and at 40 uL a 1.000 uL mix
+  # at 16.0%. A pinned percentage describes one plate and is quietly wrong about the next.
+  #
+  # It decides how much extra a mix well must hold for its last draw to still be reachable:
+  #
+  #     extra_dead_uL = 0.49 * g - 0.008 * g^2
+  #
+  # It never changes a transfer volume.
+  enzyme_glycerol_pct: 50.0
+
+  # The upper edge of the correction table above. The quadratic turns over at 30.6% and then
+  # declines, which is an artefact of the fit, so anything past this is refused rather than
+  # extrapolated. Otherwise a thicker mix would be given a smaller dead volume.
+  glycerol_table_max_pct: 27.5
+
+
+# Your enzyme stocks, keyed by the name a backbone uses.
+#
+# A backbone naming an enzyme that is not here is refused. A guessed stock activity is an
+# enzyme dose nobody chose, and every downstream number reports it as ordinary.
+#
+# `product` is what to call it on a bench document. The key is what the code joins on.
+reagents:
+  BsaI:
+    product: BsaI-HFv2
+    neb: R3733L
+    u_per_ul: 20
+  t4_ligase:
+    neb: M0202L
+    u_per_ul: 400
+
+
+# YOUR BACKBONES. Nothing doses until this block names them.
+#
+#   enzyme      which Type IIS enzyme cuts it. must be a key of `enzymes:` below
+#   bp          its length, for the fmol of vector the mix needs
+#   ng_per_ul   your miniprep, nanodropped
+#
+# `null` means NOT MEASURED, and using that backbone stops the run. It is not a fallback: the
+# number decides the vector and water split in every mix well and changes no transfer volume,
+# so a wrong one is invisible in the picklist. There is deliberately no `default:` entry, so
+# that a backbone added here cannot inherit somebody else's prep.
+#
+# Delete the example and put your own in.
+backbones:
+  pVEC1: {enzyme: BsaI, bp: 5698, ng_per_ul: 126.0}
+
+
+# Type IIS enzymes.
+#
+# The package ships BsaI and SapI. Add one here and it is available immediately; repeat a
+# shipped name and yours replaces it. Every value reaches the run lock, so a plate cut by a
+# redefined enzyme says so.
+#
+#   recognition  the site, sense strand
+#   spacer       bases between the end of the site and the cut on the strand carrying it.
+#                the 1 in BsaI's GGTCTC(1/5)
+#   overhang     HOW MANY BASES the overhang is. the difference between the two numbers in
+#                that notation. THREE for SapI, FOUR for BsaI, and never assumed: code that
+#                hard-codes 4 builds SapI junctions one base too long
+#   adapter5/3   the flanking pad that presents the site to a fragment. optional, and used
+#                only when designing a fragment, never when checking one
+enzymes:
+  BsaI:
+    recognition: GGTCTC
+    spacer: 1
+    overhang: 4
+    adapter5: atactacGGTCTCa
+    adapter3: tGAGACCgtagtat
+  SapI:
+    recognition: GCTCTTC
+    spacer: 1
+    overhang: 3
+    adapter5: atactacGCTCTTCa
+    adapter3: tGAAGAGCgtagtat
+
+
+# The optional assembly check, also reachable as `echoworks build --check-assembly`.
+#
+# It digests every fragment and checks the pieces form one circle. It needs sequences on your
+# source sheet. Off by default, and the run lock records which it was, because a check that
+# silently did not run is worse than one that was never written.
+#
+# `enzyme: null` uses each backbone's own, which is right when a plate carries backbones cut
+# with different enzymes.
+fidelity:
+  enabled: false
+  enzyme: null
