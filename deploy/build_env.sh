@@ -23,6 +23,22 @@ if [ -d "$TARGET" ]; then
 fi
 
 mkdir -p "$ROOT"
+
+# Without this, a failed pip install leaves a half-built $TARGET behind, and every later run
+# refuses because "$TARGET already exists" -- turning one transient network failure into a
+# manual cleanup nobody documented. `current` is only ever moved on success, so a failure
+# here leaves the previous release serving.
+cleanup() {
+    status=$?
+    if [ "$status" -ne 0 ] && [ -d "$TARGET" ]; then
+        echo "Build failed; removing the half-built $TARGET so this can be retried."
+        chmod -R u+w "$TARGET" 2>/dev/null
+        rm -rf "$TARGET"
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+
 conda create -y -p "$TARGET" python=3.11
 conda run -p "$TARGET" pip install \
     "echoworks[echoworks,xlsx] @ git+ssh://git@github.com/MillesLab/echoworks.git@${TAG}"
