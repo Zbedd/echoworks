@@ -4,8 +4,8 @@ The package exists so a lab member with a plate and a spreadsheet can build a pi
 only stays true while it does not quietly acquire a dependency on this repo -- and the way
 it would acquire one is not a decision anybody makes. It is a convenience import inside a
 function body, added while fixing something else, that nothing executes and no test reaches.
-``ruff``'s ``F821`` cannot see it (the name resolves fine) and ``tests/test_deferred_imports.py``
-only asks whether the target exists, not which package it is in.
+``ruff``'s ``F821`` cannot see it (the name resolves fine), and a test that merely calls the
+function around it only asks whether the target exists, not which package it is in.
 
 So this file asserts the layering in ``echoworks/__init__`` rather than trusting it, and it
 does so **statically** -- walking the AST of every module -- because half of this repo's
@@ -25,6 +25,13 @@ and its own sibling. Anything else fails, whatever it is called -- which means t
 keeps working unchanged on the day the package moves to a repository of its own, and the
 consumer that used to be named here is then just one more thing that was never declared.
 
+**The suite is walked by that same rule**, because a test reaching for a consumer is the one
+import nothing else here would see: no module under ``src`` names it, so no walk of the
+package finds it, and on a development machine where the consumer is installed the import
+would simply succeed -- quietly, in exactly the setting where somebody would go looking. A
+package's tests have to run where its consumers do not exist; that is most of what being a
+package means.
+
 **The core may not touch a file format, in either direction.** ``csv``, ``pandas``,
 ``openpyxl``, ``yaml`` are how a file becomes data, and the core takes objects and Mappings.
 This is the rule that keeps a vendor renaming a column from being able to reach the
@@ -39,6 +46,10 @@ The exemptions below encode the layers ``echoworks/__init__`` describes, and eac
   whoever emailed you a spreadsheet, and only the second churns.
 * **L3, the driver** (``DRIVERS``) may read, because somebody has to open the file the user
   named. It computes nothing, so a format reaching it reaches nothing else.
+* **L2, the converters** (``CONVERTERS``) are exempt from the second rule outright, because
+  turning a file into objects is the whole of what they are for. The first rule still binds
+  them: the same wheel installs them, so an undeclared import there breaks the same fresh
+  install, and it is why they are walked here at all.
 
 Both lists are literal module names rather than patterns, so growing either is a deliberate
 act that shows up in a diff.
@@ -62,7 +73,8 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
-PACKAGE = REPO / "src" / "echoworks"
+SRC = REPO / "src"
+TESTS = REPO / "tests"
 
 #: The package's own top-level names. Importing a sibling is fine; importing a consumer is
 #: not, and neither is anything undeclared -- see ``_allowed_roots``.
@@ -90,13 +102,18 @@ WRITES = frozenset({"echoworks.build", "echoworks.render"})
 #: is how a tool grows a path nobody tests.
 DRIVERS = frozenset({"echoworks.cli"})
 
+#: **L2 — the converters.** Outside the core entirely: a file becoming objects is the whole
+#: of what they do, so the format rules below do not apply to them. They are still walked for
+#: undeclared imports, because the same wheel installs them.
+CONVERTERS = frozenset({"echoworks_io"})
+
 #: Attribute and function names that read a path. A tripwire, not a proof -- a determined
 #: caller can always get bytes -- but every realistic way this happens by accident is here.
 READERS = frozenset({"read_text", "read_bytes", "read_csv", "read_excel", "read_parquet",
                      "safe_load", "load", "loads", "iglob"})
 
 
-def _declared_dependencies() -> frozenset:
+def _declared_dependencies(extras=("echoworks", "xlsx")) -> frozenset:
     """Every third-party root the package declares it may import, from ``pyproject.toml``.
 
     Read rather than restated. A dependency added to the project and not to a list here
@@ -111,7 +128,7 @@ def _declared_dependencies() -> frozenset:
     # The core declares none of these; the optional extras are what `echoworks` needs to
     # draw and to serialise. Both are read, because an extra is still declared.
     raw = list(project.get("dependencies", []))
-    for extra in ("echoworks", "xlsx"):
+    for extra in extras:
         raw += list(project.get("optional-dependencies", {}).get(extra, []))
 
     roots = set()
@@ -130,14 +147,39 @@ def _allowed_roots() -> frozenset:
     return frozenset(sys.stdlib_module_names) | _declared_dependencies() | OWN
 
 
-def _modules():
-    """Every module in the package, as ``(dotted name, path, parsed tree)``."""
-    for path in sorted(PACKAGE.rglob("*.py")):
+def _allowed_in_tests() -> frozenset:
+    """The same, plus whatever ``dev`` declares -- the suite may import ``pytest``.
+
+    Kept separate rather than folded into the allowlist above, because a package module that
+    imports ``pytest`` is an ``ImportError`` on any install that did not ask for the extra.
+    """
+    return _allowed_roots() | _declared_dependencies(("dev",))
+
+
+def _walk(directory, base):
+    """``(dotted name, path, parsed tree)`` for every module under ``directory``."""
+    for path in sorted(directory.rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
-        rel = path.relative_to(PACKAGE.parent).with_suffix("")
+        rel = path.relative_to(base).with_suffix("")
         dotted = ".".join(rel.parts).removesuffix(".__init__")
         yield dotted, path, ast.parse(path.read_text(), filename=str(path))
+
+
+def _modules():
+    """Every module the wheel installs -- both top-level packages, not just the core.
+
+    ``echoworks_io`` ships in the same wheel, so an undeclared import there reaches a lab
+    member as the same ``ImportError`` on the same fresh install. What it is exempt from is
+    the two core rules, and that exemption is ``CONVERTERS``, not being left unwalked.
+    """
+    for root in sorted(OWN):
+        yield from _walk(SRC / root, SRC)
+
+
+def _test_modules():
+    """Every module in the suite itself."""
+    return list(_walk(TESTS, REPO))
 
 
 def _imported_roots(tree):
@@ -189,11 +231,34 @@ def test_every_import_is_declared(dotted, path, tree):
         f"own, which is the one thing it exists to be.")
 
 
+@pytest.mark.parametrize("dotted,path,tree", _test_modules(),
+                         ids=[d for d, _, _ in _test_modules()])
+def test_the_suite_imports_no_consumer(dotted, path, tree):
+    """The same allowlist, applied to the tests -- plus whatever ``dev`` declares.
+
+    This is the half no walk of ``src`` can do. A test importing a package that CONSUMES this
+    one leaves no trace in the package itself, and on a development machine where the consumer
+    is installed it does not fail either -- it succeeds, which is the whole problem. So it is
+    asserted rather than left to the interpreter, and by the same allowlist as above, which
+    means this names no consumer and needs no edit when one appears or goes away.
+    """
+    undeclared = sorted(set(_imported_roots(tree)) - _allowed_in_tests())
+    assert not undeclared, (
+        f"{path.relative_to(REPO)} imports {undeclared}, which is neither this package nor "
+        f"anything `pyproject.toml` declares.\n"
+        f"If it is a package that CONSUMES this one, the test is an integration test and it "
+        f"belongs in that consumer's repository: this suite has to pass where the consumer "
+        f"does not exist, which is the machine a lab member has. If it is a third-party "
+        f"package the suite genuinely needs, declare it in the `dev` extra.")
+
+
 @pytest.mark.parametrize("dotted,path,tree", list(_modules()),
                          ids=[d for d, _, _ in _modules()])
 def test_the_core_knows_no_file_formats(dotted, path, tree):
     """``csv``, ``pandas``, ``yaml``, ``openpyxl`` -- the core takes objects, not files."""
     roots = _imported_roots(tree)
+    if _in(dotted, CONVERTERS):
+        pytest.skip("a converter turns a file into objects; formats are what it is for")
     if _in(dotted, DRIVERS):
         pytest.skip("a driver resolves paths and calls the layers below; it computes nothing")
     # The emit layer may serialise -- `csv` for the picklist, `yaml` for the lock -- because
@@ -218,6 +283,8 @@ def test_the_core_opens_no_input_path(dotted, path, tree):
     Writing is not checked, and that is the deliberate asymmetry: ``build`` writes the
     picklist and the bench documents, because producing them is what the package is for.
     """
+    if _in(dotted, CONVERTERS):
+        pytest.skip("a converter is handed a path on purpose; reading it is its whole job")
     if _in(dotted, DRIVERS):
         pytest.skip("a driver opens the file the user named; that is what a driver is for")
 
