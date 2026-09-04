@@ -33,6 +33,14 @@ echoworks = "echoworks.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# THE SHIPPED CONFIG IS NOT A PYTHON FILE, so setuptools does not include it unless told.
+# Without this the wheel builds fine, imports fine, and `echoworks init` raises
+# FileNotFoundError on the first machine that installed rather than developed -- which is
+# every machine except the author's. `tests/test_packaging.py` asserts that every non-Python
+# file under the package is covered by a pattern here.
+[tool.setuptools.package-data]
+echoworks = ["*.yaml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
