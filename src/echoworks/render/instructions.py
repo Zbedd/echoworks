@@ -31,9 +31,12 @@ caller passes the rendered lines; nothing here interprets them."""
 
 from __future__ import annotations
 
-from typing import List, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, List, Mapping, Optional, Sequence
 
 from .. import echo as echo_mod
+
+if TYPE_CHECKING:                       # `plates` imports nothing from `render`, so a
+    from ..plates import PassStep       # runtime import would work; this keeps it one way.
 
 
 
@@ -281,9 +284,50 @@ def _undelivered_section(undelivered: Optional[Mapping[str, Sequence[str]]]) -> 
 
 
 
+def _passes_section(steps: Sequence["PassStep"]) -> List[str]:
+    """How to run a picklist that spans more than one source plate.
+
+    **Silent for a one-plate plate**, which is nearly every plate: a heading saying "run the
+    one run" is a step somebody has to read past, and a document with steps that do not
+    matter is one whose steps stop being read.
+
+    The paragraph a bench actually needs is the last one. The mix is drawn on the final
+    pass, so a run stopped halfway leaves wells holding fragments and nothing that can cut
+    or ligate them -- dead, not short. That is a property to know rather than to check,
+    because the way it fails is by somebody deciding a half-run plate is worth cycling.
+    """
+    steps = list(steps)
+    if len(steps) < 2:
+        return []
+    lines = ["## Two-pass run" if len(steps) == 2 else f"## {len(steps)}-pass run", "",
+             f"The reactions on this plate draw from {len(steps)} source plates, so the "
+             f"picklist is {len(steps)} runs with a plate swap between them. **The "
+             f"destination plate stays on the deck throughout** — it is the same reaction "
+             f"plate every pass writes into, and only the source plate changes.", "",
+             "| pass | source plate | transfers | wells touched | reagents |",
+             "|---|---|---|---|---|"]
+    for i, step in enumerate(steps, start=1):
+        lines.append(f"| {i} | `{step.plate}` | {step.transfers} | {step.reactions} | "
+                     f"{'master mix + water' if step.loads_reagents else 'none — fragments only'} |")
+    lines += ["",
+              "Run them in that order and run all of them. **The master mix is drawn on the "
+              "last pass**, so until it has run every well on the plate is fragments in "
+              "buffer: no enzyme, no ligase, no backbone, and nothing that can cycle into a "
+              "colony. A run stopped halfway therefore leaves dead wells rather than short "
+              "ones that assemble anyway — which is the whole reason a reaction is allowed "
+              "to be filled across a swap at all.",
+              "",
+              "Seal the destination plate between passes and swap promptly. The wells hold "
+              "well under a microlitre until the mix lands, and that is the one part of "
+              "this the instrument is not doing for you.",
+              ""]
+    return lines
+
+
 def render(policy, fragment_counts: Mapping[int, int], base: str, plan, mix_nl: float,
            recipes: Sequence["echo_mod.RecipeRow"],
            undelivered: Optional[Mapping[str, Sequence[str]]] = None,
+           passes: Sequence["PassStep"] = (),
            extra: Sequence[str] = ()) -> str:
     """The bench-facing summary, in markdown: the order of operations and what not to skip.
 
@@ -325,6 +369,11 @@ def render(policy, fragment_counts: Mapping[int, int], base: str, plan, mix_nl: 
              "properties of the junction, not the design, so pooling designs cut at the "
              "same boundaries yields chimeras nobody asked for.", ""]
     lines += _undelivered_section(undelivered)
+    # BEFORE the reaction sections, because it is the shape of the run: a person reading
+    # this at the instrument needs to know there are two runs before they read what one
+    # run does. `plates.passes` derives it, so this and the per-pass picklist files cannot
+    # disagree about which plate goes on first.
+    lines += _passes_section(passes)
 
     sizes = {int(k): int(v) for k, v in dict(fragment_counts).items() if v}
     # The reagent wells are NOT enumerated here. `_mix_recipe_section` gives one row per
