@@ -169,3 +169,128 @@ def test_the_dosing_key_survives_a_yaml_round_trip_of_the_policy(policy):
     reread = EchoPolicy.from_mapping(yaml.safe_load(yaml.safe_dump(policy.to_params())))
     assert _job(reread).dosing_key() == _job(policy).dosing_key()
 
+
+
+# -- filling one reaction across a plate swap ------------------------------------------
+
+
+def _two_plate_job(policy, **over):
+    """One reaction whose two fragments are on two plates. The shape a remade eBlock makes."""
+    base = dict(
+        tubes=(Tube("a", "OLD", "A1", 600, 20.0), Tube("b", "NEW", "A2", 400, 20.0)),
+        reactions=(Reaction("one", "B1", "pVEC1", ("a", "b")),),
+        backbones={"pVEC1": Backbone("pVEC1", "BsaI", 5698, 126.0)},
+        policy=policy, destination_plate="PCR96-1", pass_order=("OLD", "NEW"))
+    base.update(over)
+    return Job(**base)
+
+
+def test_a_declared_pass_order_lets_one_reaction_draw_from_two_plates(policy):
+    """The premise of a resynth plate: a construct whose remade fragment is on a later
+    shipment keeps every other fragment on the plate it already came on."""
+    assert len(_two_plate_job(policy).placements()) == 2
+
+
+def test_the_master_mix_is_drawn_on_the_last_pass(policy):
+    """**The whole safety argument.** Until the mix lands, the destination well holds
+    fragments in buffer and cannot cut, ligate or transform -- so a run stopped after pass
+    one leaves a dead well rather than a short one that assembles what it has."""
+    from echoworks import plates
+
+    job = _two_plate_job(policy)
+    _, mix, _ = plates.picklist_parts(
+        job.placements(), job.destinations(), job.vector_by_label(), policy,
+        job.enzyme_by_vector(), destination_plate=job.destination_plate,
+        source_names=job.source_names(), concentrations=job.concentrations(),
+        pass_order=job.pass_order)
+    assert {row["Source Plate Name"] for row in mix} == {"NEW"}
+
+
+def test_reversing_the_pass_order_moves_the_mix(policy):
+    """It is not a cosmetic declaration: the same tubes mounted the other way round put the
+    reagents on the other plate, which is why `pass_order` is in `dosing_key` unsorted."""
+    from echoworks import plates
+
+    job = _two_plate_job(policy, pass_order=("NEW", "OLD"))
+    _, mix, _ = plates.picklist_parts(
+        job.placements(), job.destinations(), job.vector_by_label(), policy,
+        job.enzyme_by_vector(), destination_plate=job.destination_plate,
+        source_names=job.source_names(), concentrations=job.concentrations(),
+        pass_order=job.pass_order)
+    assert {row["Source Plate Name"] for row in mix} == {"OLD"}
+    assert job.dosing_key() != _two_plate_job(policy).dosing_key()
+
+
+def test_a_pass_order_missing_a_plate_in_use_is_refused(policy):
+    """An unranked plate has no position, so "last pass" would fall back to iteration order
+    and a mix could be drawn from a plate already off the deck."""
+    with pytest.raises(JobError, match="does not say when"):
+        _two_plate_job(policy, pass_order=("OLD",))
+
+
+def test_a_pass_order_naming_an_unused_plate_is_refused(policy):
+    """A run somebody would mount for nothing, and far more likely a misspelling."""
+    with pytest.raises(JobError, match="which no fragment on this plate is drawn from"):
+        _two_plate_job(policy, pass_order=("OLD", "NEW", "TYPO"))
+
+
+def test_without_a_pass_order_a_straddling_reaction_is_still_refused(policy):
+    """At order time the plates are a proposal, so a straddle is a layout bug and not a
+    plate swap. The refusal has to survive the feature that relaxes it."""
+    with pytest.raises(JobError, match="one reaction is filled in one pass"):
+        _two_plate_job(policy, pass_order=())
+
+
+def test_the_passes_are_reported_in_the_order_the_bench_mounts_them(policy):
+    """One derivation for the instructions and for splitting the picklist into files."""
+    from echoworks import plates
+
+    job = _two_plate_job(policy)
+    inserts, mix, plan = plates.picklist_parts(
+        job.placements(), job.destinations(), job.vector_by_label(), policy,
+        job.enzyme_by_vector(), destination_plate=job.destination_plate,
+        source_names=job.source_names(), concentrations=job.concentrations(),
+        pass_order=job.pass_order)
+    steps = plates.passes(inserts + mix, plan, job.pass_order)
+    assert [s.plate for s in steps] == ["OLD", "NEW"]
+    assert [s.loads_reagents for s in steps] == [False, True]
+
+
+def test_a_mix_drawn_before_a_fragment_is_refused_on_the_emitted_rows(policy):
+    """`echo.verify_picklist` check 4, in its two-pass form. It reads the picklist somebody
+    would run rather than the dictionary it was built from, so it survives a change to how
+    `plate_of` is derived -- which is the thing most likely to move."""
+    from echoworks import echo as echo_mod
+    from echoworks import plates
+
+    job = _two_plate_job(policy)
+    inserts, mix, plan = plates.picklist_parts(
+        job.placements(), job.destinations(), job.vector_by_label(), policy,
+        job.enzyme_by_vector(), destination_plate=job.destination_plate,
+        source_names=job.source_names(), concentrations=job.concentrations(),
+        pass_order=job.pass_order)
+
+    def verify(rows, plan_, order):
+        echo_mod.verify_picklist(
+            rows, plan_, {"one": 2}, job.destinations(), policy,
+            source_plate="Source Plate Name", source_well="Source Well",
+            destination_well="Destination Well", transfer_volume="Transfer Volume",
+            pass_order=order)
+
+    verify(inserts + mix, plan, job.pass_order)          # the premise
+    # The mix moved back onto the first plate: the well can now cycle a fragment short.
+    moved = [dict(row, **{"Source Plate Name": "OLD"}) for row in mix]
+    with pytest.raises(ValueError, match="can cycle while it is still short"):
+        verify(inserts + moved, _plan_on(plan, echo_mod, "OLD"), job.pass_order)
+
+
+def _plan_on(plan, _echo_mod, plate: str):
+    """The same mix plan with its reagent wells moved to another plate.
+
+    Needed because `verify_picklist` tells a reagent row from a fragment row by its well
+    address, so moving the rows without moving the plan would make them read as fragments.
+    """
+    from dataclasses import replace
+
+    wells = [replace(w, plate=plate) for w in plan.wells]
+    return replace(plan, wells=tuple(wells))
