@@ -141,6 +141,15 @@ class Job:
     #: pipetted into. Our own tubes are added automatically; this is for everything else.
     occupied: Tuple[SourceWell, ...] = ()
     overwrite_reagent_wells: bool = False
+    #: The source plates in the order the bench mounts them, and the only thing that lets a
+    #: reaction draw fragments from more than one. **Empty means one pass**, and a reaction
+    #: whose fragments are on two plates is then refused below -- which is right wherever
+    #: the plates are a proposal rather than a rack somebody is holding.
+    #:
+    #: Declared and never inferred: nothing in a set of tubes says which plate goes on
+    #: first, and the answer decides which pass every master mix is drawn on. It is in
+    #: ``dosing_key`` for that reason -- it moves no droplet and it moves every reagent.
+    pass_order: Tuple[str, ...] = ()
     #: Rendered verbatim into the bench documents, never interpreted. See the module
     #: docstring for why it is excluded from ``dosing_key``.
     notes: Mapping[str, Any] = field(default_factory=dict)
@@ -203,13 +212,16 @@ class Job:
                     f"({sorted(self.backbones)})")
 
             plates = {by_name[f].plate for f in reaction.fragments if f in by_name}
-            if len(plates) > 1:
-                # Physical, not a convention: an ECHO fills a destination well in one pass,
-                # so a fragment on a plate that pass is not addressing is simply not
-                # delivered -- and every volume check downstream still passes.
+            if len(plates) > 1 and not self.pass_order:
+                # An ECHO fills a destination well from one source plate at a time, so
+                # without a declared plate swap a fragment on another plate is simply not
+                # delivered -- and every volume check downstream still passes. `pass_order`
+                # is how a caller says the swap is intended; see `plates.picklist_parts`
+                # for why the mix is then drawn on the last pass and not the first.
                 problems.append(
                     f"reaction {reaction.label!r} draws fragments from {sorted(plates)}, "
-                    f"and one reaction is filled in one pass from one plate")
+                    f"and one reaction is filled in one pass from one plate. Declare a "
+                    f"`pass_order` to fill it across a plate swap instead.")
 
         for code, backbone in self.backbones.items():
             if not backbone.enzyme:
@@ -218,6 +230,16 @@ class Job:
                     f"backbone, and dosing it off another backbone's enzyme is a mix that "
                     f"cannot cut the DNA it is mixed with -- no colonies, and "
                     f"indistinguishable from a bad ligation.")
+
+        if self.pass_order:
+            # Through `plates.rank_passes`, the same check `picklist_parts` makes -- a job
+            # that passed here and was refused there would be a plate whose two doors
+            # disagree about what a legal pass order is.
+            from .plates import rank_passes
+            try:
+                rank_passes([t.plate for t in self.tubes], self.pass_order)
+            except ValueError as exc:
+                problems.append(str(exc))
 
         if not self.reactions:
             problems.append("a job with no reactions has nothing to pipette")
@@ -420,6 +442,11 @@ class Job:
             self.destination_plate,
             tuple(sorted((w.plate, w.well) for w in self.occupied)),
             self.overwrite_reagent_wells,
+            # NOT sorted, unlike everything above it: the order IS the fact. Sorting it
+            # would make a job that mounts the remade plate second compare equal to one
+            # that mounts it first, and those are two plates -- the mix is drawn on the
+            # last pass, so they put the reagents on different plates.
+            tuple(self.pass_order),
         )
 
 

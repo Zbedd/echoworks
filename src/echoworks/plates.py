@@ -226,13 +226,19 @@ def plate_key(placement: Placement):
 def straddling(placements: Sequence[Placement]) -> Dict[str, List]:
     """Constructs whose fragments sit on more than one source plate.
 
-    An ECHO run addresses one source plate at a time, so a construct whose pieces straddle
-    plates yields a destination well that was only partly filled -- and the reaction still
-    runs, and still produces colonies. Deduplication makes this reachable where a
-    contiguous per-construct allocation could not: a shared fragment is placed at its first
-    use, which may be plates away from where a later construct's own fragments land.
-    Reported rather than prevented, because the fix is a bigger plate or a split order and
-    both are the caller's decision.
+    An ECHO addresses one source plate at a time, so a construct whose pieces straddle
+    plates cannot be filled in a single run. Whether that is a fault depends on where the
+    placements came from, which is why this reports rather than refuses:
+
+    * **At order time it is a layout bug.** The plates are a proposal nobody has made yet,
+      so a straddle means ``lay_out`` scattered a construct across plates it did not have
+      to -- deduplication makes that reachable, since a shared fragment is placed at its
+      first use, which may be plates away from where a later construct's own fragments
+      land. The fix is a bigger plate or a split order, and both are the caller's decision.
+    * **On plates that physically exist it is a plate swap**, and an ordinary one: the
+      destination plate stays on the deck while the source plate is changed. That is what
+      ``picklist_parts``' ``pass_order`` expresses, and it is the only thing that makes a
+      straddle safe -- see the mix-lands-last rule there.
     """
     plates_by: Dict[str, set] = {}
     for placement in placements:
@@ -300,14 +306,16 @@ def picklist(placements: Sequence[Placement], destinations_by_label: Mapping[str
              destination_plate: str, source_names: Mapping[int, str],
              concentrations: Optional[Mapping[str, float]] = None,
              occupied: Sequence["echo_mod.SourceWell"] = (),
-             overwrite_reagent_wells: bool = False) -> List[Dict[str, Any]]:
+             overwrite_reagent_wells: bool = False,
+             pass_order: Sequence[str] = ()) -> List[Dict[str, Any]]:
     """The whole picklist, eBlock rows then master-mix rows. See ``picklist_parts``."""
     inserts, mix, _ = picklist_parts(placements, destinations_by_label, vector_by_label,
                                      policy, enzyme_by_vector,
                                      destination_plate=destination_plate,
                                      source_names=source_names,
                                      concentrations=concentrations, occupied=occupied,
-                                     overwrite_reagent_wells=overwrite_reagent_wells)
+                                     overwrite_reagent_wells=overwrite_reagent_wells,
+                                     pass_order=pass_order)
     return inserts + mix
 
 
@@ -319,6 +327,7 @@ def picklist_parts(placements: Sequence[Placement],
                    concentrations: Optional[Mapping[str, float]] = None,
                    occupied: Sequence["echo_mod.SourceWell"] = (),
                    overwrite_reagent_wells: bool = False,
+                   pass_order: Sequence[str] = (),
                    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], "echo_mod.MixPlan"]:
     """**The** ECHO picklist: every eBlock transfer, then every master-mix transfer.
 
@@ -352,6 +361,27 @@ def picklist_parts(placements: Sequence[Placement],
     against our 83. It is unioned with our own placements and reaches ``echo.mix_plan``,
     which walks the reagent row past whatever is in the way. Passing nothing means "nothing
     else is on these plates", which is true of an order-time check and of no real plate.
+
+    ``pass_order`` names the source plates in the order the bench mounts them, and is what
+    lets a construct draw fragments from more than one. **Without it a straddling construct
+    is refused**, and that is the right answer wherever the plates are a proposal: at order
+    time nobody has mounted anything, so a straddle is ``lay_out`` having scattered a
+    construct rather than a plate swap somebody intends. Declaring the order is the caller
+    saying these plates physically exist and this is the sequence they go on the deck --
+    it is never inferred, because nothing in a set of placements says which plate is first
+    and the answer decides where every master mix lands.
+
+    **The mix and the water are drawn on the LAST pass a construct's fragments appear in.**
+    That is the whole safety argument for filling a well across two runs. A reaction that
+    never receives its later pass then has no enzyme, no ligase and no backbone: it cannot
+    cut, cannot ligate and gives no colonies, so an interrupted run leaves dead wells rather
+    than the partly-filled-but-still-cycling well that a straddle is otherwise refused for.
+    Put the mix on the first pass instead and the failure becomes invisible again -- a well
+    short of one fragment assembles what it has and grows.
+
+    It follows that a mix well serves reactions from several passes and is loaded once,
+    before the first of them. The recipe is unchanged: what a well holds is decided by the
+    backbone and the draw count, not by which run empties it.
     """
     measured = dict(concentrations or {})
     names = {int(k): str(v) for k, v in source_names.items()}
@@ -363,18 +393,33 @@ def picklist_parts(placements: Sequence[Placement],
     for placement in placements:
         by_construct.setdefault(placement.construct, []).append(placement)
 
-    # A construct's fragments must be on ONE plate, because one reaction draws them all
-    # together in one pass and its mix comes from the reagent row of that same plate. This
-    # replaces a blanket refusal of a second source plate -- which was never a physical
-    # constraint, only the reagent row having been assigned once for the whole order.
-    split = {label: sorted({at(p).plate for p in group}) for label, group in by_construct.items()}
+    # WHICH PLATE EACH REACTION DRAWS ITS MIX FROM, and it is the one decision `pass_order`
+    # exists to make. Without a declared order a construct's fragments must be on ONE plate,
+    # because one reaction draws them all in one pass and its mix comes from the reagent row
+    # of that same plate. (That refusal already replaced a blanket ban on a second source
+    # plate, which was never physical -- only the reagent row having been assigned once for
+    # the whole order.)
+    plates_of = {label: [at(p).plate for p in group]
+                 for label, group in by_construct.items()}
+    split = {label: sorted(set(found)) for label, found in plates_of.items()}
     split = {label: found for label, found in split.items() if len(found) > 1}
-    if split:
+    if split and not pass_order:
         raise ValueError(
             f"{len(split)} construct(s) draw fragments from more than one source plate, and "
             f"one reaction takes them all in one pass -- the destination well would be "
-            f"partly filled, cycle anyway and give colonies. First: {sorted(split)[:3]}")
-    plate_of = {label: at(group[0]).plate for label, group in by_construct.items()}
+            f"partly filled, cycle anyway and give colonies. Pass `pass_order` to fill it "
+            f"across a plate swap instead, naming the plates in the order the bench mounts "
+            f"them. First: {sorted(split)[:3]}")
+
+    if pass_order:
+        rank = rank_passes([p for found in plates_of.values() for p in found], pass_order)
+        # **LAST, not first.** See the docstring: the mix is what makes a well able to
+        # cycle, so putting it on the final pass is what makes an interrupted run leave dead
+        # wells instead of short ones that still give colonies.
+        plate_of = {label: max(found, key=lambda name: rank[name])
+                    for label, found in plates_of.items()}
+    else:
+        plate_of = {label: found[0] for label, found in plates_of.items()}
 
     rows: List[Dict[str, Any]] = []
     insert_nl: Dict[str, float] = {}
@@ -456,8 +501,83 @@ def picklist_parts(placements: Sequence[Placement],
         {label: len(group) for label, group in by_construct.items()},
         {label: well for label, well in destinations_by_label.items() if label in served},
         policy, source_plate=SOURCE_PLATE, source_well=SOURCE_WELL,
-        destination_well=DESTINATION_WELL, transfer_volume=TRANSFER_VOLUME)
+        destination_well=DESTINATION_WELL, transfer_volume=TRANSFER_VOLUME,
+        # Which turns its check 4 from "one source plate per reaction" into "the mix lands
+        # on the last pass". The rule is already true by construction from `plate_of`
+        # above; it is re-checked on the emitted rows because construction is what changes.
+        pass_order=pass_order)
     return rows, mix, plan
+
+
+def rank_passes(in_use: Sequence[str], pass_order: Sequence[str]) -> Dict[str, int]:
+    """``{source plate: which pass it is mounted on}``, or refuse.
+
+    **One derivation, because two callers need it and they must not disagree.** ``Job``
+    checks a plate before anything is dosed and ``picklist_parts`` decides where each mix
+    is drawn; if one accepted a pass order the other rejected, a plate would pass its
+    refusals and then be built to a rule nobody declared.
+
+    A typo is not cosmetic here. An unnamed plate has no rank, so "last pass" would fall
+    back to whatever order a set happened to iterate in, and a master mix would be drawn
+    on a plate the run has already finished with -- reagents into a well that is no longer
+    on the deck, which is a reaction with no enzyme and a picklist that still looks right.
+    """
+    used = sorted(set(in_use))
+    rank = {name: i for i, name in enumerate(pass_order)}
+    unranked = [name for name in used if name not in rank]
+    if unranked:
+        raise ValueError(
+            f"the pass order does not say when {unranked} goes on the deck, and it holds "
+            f"fragments this plate draws. Every source plate in use must be named, because "
+            f"the order is what decides which pass each master mix is drawn on.")
+    idle = [name for name in pass_order if name not in set(used)]
+    if idle:
+        raise ValueError(
+            f"the pass order names {idle}, which no fragment on this plate is drawn from. "
+            f"A plate nobody draws from is a run somebody would mount for nothing, and more "
+            f"likely a misspelled plate name -- in use: {used}.")
+    return {name: rank[name] for name in used}
+
+
+@dataclass(frozen=True)
+class PassStep:
+    """One source plate on the deck, and what running it does.
+
+    Derived from the emitted picklist rather than from the plan, and derived ONCE: the
+    cloning instructions and the per-pass picklist files both describe the same sequence of
+    runs, and two derivations of one sequence is how a bench comes to hold two documents
+    that disagree about which plate goes on first.
+    """
+
+    #: The source plate's name, as the instrument matches it against the deck.
+    plate: str
+    #: Every transfer drawn from this plate, reagents included.
+    transfers: int
+    #: Destination wells this pass puts anything into.
+    reactions: int
+    #: Whether the reagent wells drawn on this pass are on this plate. A pass that loads
+    #: none is fragments only, and its destination wells cannot cycle until a later one.
+    loads_reagents: bool
+
+
+def passes(rows: Sequence[Mapping[str, Any]], plan,
+           pass_order: Sequence[str]) -> List[PassStep]:
+    """The runs this picklist is, in the order the bench mounts the plates.
+
+    One pass per source plate. A single-plate picklist is one pass and reads as the
+    ordinary case it is; the list is what the instructions render and what splits the
+    picklist into the files the instrument eats, one source plate at a time.
+    """
+    mix_wells = {str(well.at) for well in plan.wells}
+    out: List[PassStep] = []
+    for name in pass_order:
+        mine = [r for r in rows if str(r[SOURCE_PLATE]) == name]
+        out.append(PassStep(
+            plate=name, transfers=len(mine),
+            reactions=len({str(r[DESTINATION_WELL]) for r in mine}),
+            loads_reagents=any(f"{r[SOURCE_PLATE]}:{r[SOURCE_WELL]}" in mix_wells
+                               for r in mine)))
+    return out
 
 
 def source_well_of(placement: Placement,

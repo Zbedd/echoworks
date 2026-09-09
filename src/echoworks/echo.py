@@ -1153,7 +1153,7 @@ def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
                     fragments_per_label: Mapping[str, int],
                     destinations_by_label: Mapping[str, str], policy: EchoPolicy, *,
                     source_plate: str, source_well: str, destination_well: str,
-                    transfer_volume: str) -> None:
+                    transfer_volume: str, pass_order: Sequence[str] = ()) -> None:
     """Everything checkable about a finished picklist, before anybody pipettes from it.
 
     These run on the EMITTED ROWS, not on the arithmetic that produced them. That is the
@@ -1166,6 +1166,10 @@ def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
     address only while one plate is in play: two plates, and an eBlock sitting in P1 of the
     second is counted as a master-mix transfer, so a reaction reports one mix when it has
     none. That is a plate of empty vectors and it verifies clean.
+
+    ``pass_order`` names the source plates in the order the bench mounts them, and changes
+    check 4 from "one plate per reaction" to "the mix lands on the last of them". Empty --
+    a single-pass plate, which is nearly every plate -- keeps the stricter form.
     """
     problems: List[str] = []
     by_dest: Dict[str, List[Mapping[str, Any]]] = {}
@@ -1204,15 +1208,39 @@ def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
             problems.append(f"{label}: {len(got)} eBlock transfers into {dest}, "
                             f"expected {want}")
 
-        # 4. ONE SOURCE PLATE per reaction. An ECHO draws a destination well's transfers
-        #    in one pass, so a fragment or a mix on a plate the pass is not addressing is
-        #    simply not delivered -- and every check above still passes, because a mix from
-        #    the WRONG plate's reagent row is still a well in `mix_wells`. This is the check
-        #    the emitted-rows layer did not gain when the source well grew a plate.
+        # 4. WHERE THE TRANSFERS SIT ACROSS PLATES. An ECHO draws from one source plate at
+        #    a time, so a fragment or a mix on a plate the run is not addressing is simply
+        #    not delivered -- and every check above still passes, because a mix from the
+        #    WRONG plate's reagent row is still a well in `mix_wells`. This is the check the
+        #    emitted-rows layer did not gain when the source well grew a plate.
         on_plates = {at(r).plate for r in group}
-        if len(on_plates) > 1:
-            problems.append(f"{label}: {dest} draws from source plates "
-                            f"{sorted(on_plates)}, and one reaction is filled in one pass")
+        if not pass_order:
+            if len(on_plates) > 1:
+                problems.append(f"{label}: {dest} draws from source plates "
+                                f"{sorted(on_plates)}, and one reaction is filled in one pass")
+        else:
+            # With a declared plate swap the reaction MAY span plates, and what has to hold
+            # instead is that the mix is drawn on the last pass the well is touched on.
+            # Until it lands the well is fragments in buffer: no enzyme, no ligase, no
+            # backbone, so a run stopped halfway leaves it dead rather than short. Mix
+            # first and a half-run plate cycles what it has and gives colonies, which is
+            # the failure the one-plate rule exists to prevent -- so this is not a weaker
+            # check, it is the same check for a plate that is filled in two goes.
+            rank = {name: i for i, name in enumerate(pass_order)}
+            unranked = sorted(on_plates - set(rank))
+            if unranked:
+                problems.append(f"{label}: {dest} draws from {unranked}, which the pass "
+                                f"order does not name")
+            else:
+                fragment_pass = max((rank[at(r).plate] for r in got), default=None)
+                mix_pass = min((rank[at(r).plate] for r in mixes), default=None)
+                if (fragment_pass is not None and mix_pass is not None
+                        and mix_pass < fragment_pass):
+                    problems.append(
+                        f"{label}: {dest} is given its master mix on pass {mix_pass + 1} "
+                        f"({pass_order[mix_pass]}) and its last fragment on pass "
+                        f"{fragment_pass + 1} ({pass_order[fragment_pass]}), so the well "
+                        f"can cycle while it is still short")
 
         # 5. the reaction lands on its nominal volume, read off the rows themselves.
         total = sum(float(r[transfer_volume]) for r in group)

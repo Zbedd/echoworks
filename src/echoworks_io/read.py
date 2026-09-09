@@ -347,7 +347,8 @@ def read(sheets: Sequence[Path], recipe: Path, config: Path, *,
          destination_plate: Optional[str] = None,
          undelivered: Optional[Path] = None,
          occupied: Sequence[SourceWell] = (),
-         overwrite_reagent_wells: bool = False) -> Tuple[Job, Dict[str, Tuple[str, ...]]]:
+         overwrite_reagent_wells: bool = False,
+         pass_order: Sequence[str] = ()) -> Tuple[Job, Dict[str, Tuple[str, ...]]]:
     """The three files as one ``Job``. **This is the lab's door.**
 
     The reaction labels are used as destination wells, which is why the recipe's first
@@ -391,7 +392,11 @@ def read(sheets: Sequence[Path], recipe: Path, config: Path, *,
               backbones={b.code: b for b in backbones}, policy=policy,
               destination_plate=destination_plate or "destination",
               occupied=tuple(occupied),
-              overwrite_reagent_wells=overwrite_reagent_wells)
+              overwrite_reagent_wells=overwrite_reagent_wells,
+              # A CALLER'S FACT, like `destination_plate` and `occupied` beside it: which
+              # plate goes on the deck first is a thing about the rack somebody is holding,
+              # and no column of a source sheet or a recipe says it.
+              pass_order=tuple(pass_order))
     # AFTER the Job is built, never before. `Job.__post_init__` is what proves every
     # fragment resolves and every reaction is well formed; dropping rows first would mean
     # deciding what to remove from a plate nothing had validated.

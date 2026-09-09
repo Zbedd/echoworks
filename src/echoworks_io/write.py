@@ -101,13 +101,15 @@ def round_trips(job: Job, scratch: Path) -> List[str]:
     reread, _ = read_job([sheet], recipe, config,
                          destination_plate=job.destination_plate,
                          occupied=job.occupied,
-                         overwrite_reagent_wells=job.overwrite_reagent_wells)
+                         overwrite_reagent_wells=job.overwrite_reagent_wells,
+                         pass_order=job.pass_order)
     if reread.dosing_key() == job.dosing_key():
         return []
 
     problems: List[str] = []
     for name, before, after in zip(("tubes", "reactions", "backbones", "policy",
-                                    "destination_plate", "occupied", "overwrite"),
+                                    "destination_plate", "occupied", "overwrite",
+                                    "pass_order"),
                                    job.dosing_key(), reread.dosing_key()):
         if before != after:
             problems.append(f"{name} did not survive the round trip: {before!r} -> {after!r}")
