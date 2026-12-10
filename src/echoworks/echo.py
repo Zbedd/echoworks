@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 # The mix sits on the SAME source plate as the eBlocks, in the row `EchoPolicy.reagent_row`
@@ -69,9 +70,10 @@ from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tup
 class EchoPolicy:
     """Acoustic transfer constants. Every number the instrument or the mix imposes.
 
-    No field carries a default. A fallback here would be a default that never reaches a
-    lock, and these are exactly the numbers whose absence is invisible: an order built
-    against the wrong droplet size is a well-formed picklist that the instrument rounds.
+    Transfer constants have no defaults: an order built against the wrong droplet size
+    is a well-formed picklist that the instrument rounds. Preparation excess falls back
+    to zero only to preserve saved recipes from before it was recorded; new choices
+    live in configuration and every resolved policy records the value.
     """
 
     droplet_nl: float
@@ -192,6 +194,9 @@ class EchoPolicy:
     #: with two enzymes. **Recorded either way**, because a check that silently did not run
     #: is worse than one that was never written.
     fidelity: Mapping[str, Any] = field(default_factory=dict)
+    #: Additional mix made in the preparation tube, never loaded into the source wells.
+    #: Old locks omit this field and must retain their historical preparation amounts.
+    preparation_excess_pct: float = 0.0
 
     def _stock_u_per_ul(self, reagent: str) -> float:
         """A reagent's stock activity, from ``reagents:``, or raise.
@@ -202,8 +207,7 @@ class EchoPolicy:
         """
         # Keyed by the name `order.enzymes` and `vectors.yaml` use, which is what lets a
         # vector's own enzyme find its stock. It was keyed by catalogue name (`bsai_hfv2`)
-        # until 2026-08-27, and that spelling is no longer read -- see `from_mapping` for
-        # why this reader carries no back-compatibility at all.
+        # until 2026-08-27, and that spelling is no longer read.
         table = dict(self.reagents or {})
         entry = table.get(reagent) or {}
         value = entry.get("u_per_ul")
@@ -373,8 +377,9 @@ class EchoPolicy:
         """A MIX well's headroom: the configured floor or the glycerol term, whichever is larger.
 
         Two different reasons to leave fluid behind, and the well has to satisfy both.
-        ``mix_headroom_ul`` is a margin somebody chose -- it absorbs pipetting error in
-        making the mix and keeps the last transfer off the survey threshold. The glycerol
+        ``mix_headroom_ul`` is a margin somebody chose to keep the last transfer off the
+        survey threshold. It is loaded into each well, so preparation losses need the
+        separate ``preparation_excess_pct`` allowance in the tube. The glycerol
         term is what the fluid imposes. Taking the max rather than the sum is deliberate:
         they are the same fluid in the same well, not two volumes stacked.
 
@@ -433,15 +438,17 @@ class EchoPolicy:
             reagents=dict(entry.get("reagents") or {}),
             enzymes=dict(entry.get("enzymes") or {}),
             fidelity=dict(entry.get("fidelity") or {}),
+            preparation_excess_pct=float(mix.get("preparation_excess_pct", 0.0)),
         )
-        # **THIS READER HAS NO BACK-COMPATIBILITY, AND THAT IS A DECISION RATHER THAN AN
-        # OVERSIGHT.** It briefly read four older spellings -- `eblock_load_ul`,
+        # Retired transfer-key spellings remain unsupported. It briefly read four -- `eblock_load_ul`,
         # `bsai_u_per_ul_rxn`, an absent `enzyme_glycerol_pct`/`glycerol_table_max_pct`, and
         # a `cycling:` block it dropped. All four existed to let an order's OWN `echo` block
         # be read back, and that path is gone (`order.worksheet._emit`): the constants that
         # dose a plate are the ones in force when it is pipetted, so a policy is always
         # supplied and never recovered from the order. With nothing reading an old block,
         # tolerating its spellings was tolerance for a file this code no longer opens.
+        # Preparation excess is different: saved worksheet recipes omitted it entirely,
+        # and a historical recipe must not acquire today's tube allowance on replay.
         #
         # `order.plates.PlateLayout` still accepts its three retired keys and MUST, which is
         # the contrast worth keeping in view: `OAP_r09_order`'s lock carries
@@ -452,6 +459,7 @@ class EchoPolicy:
             raise ValueError("echo policy `droplet_nl` must be positive")
         if policy.buffer_stock_x <= 0:
             raise ValueError("echo policy `buffer_stock_x` must be positive")
+        _check_preparation_excess(policy.preparation_excess_pct)
         # Per assembly enzyme, because `mm_fixed_ul` is: two backbones on one plate may be
         # cut with two enzymes whose stocks differ in activity. Checked over every enzyme
         # this config can price rather than over the plate's, which is not known here.
@@ -528,7 +536,8 @@ class EchoPolicy:
                            "assembly_u_per_ul_rxn": self.assembly_u_per_ul_rxn,
                            "t4_ligase_u_per_ul_rxn": self.t4_ligase_u_per_ul_rxn,
                            "enzyme_glycerol_pct": self.enzyme_glycerol_pct,
-                           "glycerol_table_max_pct": self.glycerol_table_max_pct},
+                           "glycerol_table_max_pct": self.glycerol_table_max_pct,
+                           "preparation_excess_pct": self.preparation_excess_pct},
             "backbones": {code: dict(entry) for code, entry in (self.backbones or {}).items()},
             "reagents": dict(self.reagents),
             "enzymes": {k: dict(v) for k, v in (self.enzymes or {}).items()},
@@ -839,8 +848,10 @@ class RecipeRow:
     reads the markdown would pipette two different mixes. So the arithmetic happens once
     here, ``worksheet.emit`` calls it once, and both renderers are handed the same list.
 
-    Every volume is **already scaled to ``load_ul``** -- see ``recipe_rows`` -- so a row is
-    read as "put this much of each of these into this well", with nothing left to multiply.
+    Every volume is **already scaled to ``load_ul``** -- see ``recipe_rows``. These are
+    the ingredients contained in the loaded aliquot, retained for saved records and maps.
+    ``preparation_rows`` combines identical aliquots into a tube recipe with its own
+    preparation allowance; it never replaces these well-sized amounts.
 
     ``water_ul`` and the rest are ``None`` for the water well (it holds water and needs no
     recipe) and for a backbone with no pinned map, which is a different thing and is what
@@ -956,6 +967,127 @@ def recipe_rows(policy: EchoPolicy, plan: MixPlan, mix_nl: float,
     return rows
 
 
+def _check_preparation_excess(excess_pct: float) -> None:
+    if not math.isfinite(excess_pct) or excess_pct < 0:
+        raise ValueError("master-mix preparation_excess_pct must be finite and non-negative")
+
+
+_RECIPE_VOLUMES = ("water_ul", "buffer_ul", "vector_ul", "assembly_ul", "t4_ligase_ul")
+
+
+@dataclass(frozen=True)
+class MixPreparation:
+    """One tube to prepare, followed by its unchanged source-well aliquots.
+
+    Source wells retain their own dead volume and headroom. Preparation excess stays in
+    this tube; counting it as a source-well load would either overfill a well or spend
+    the allowance before the first transfer. ``wells`` preserves the original rows so
+    saved well recipes and maps never acquire tube-sized volumes.
+    """
+
+    wells: Tuple[RecipeRow, ...]
+    excess_pct: float
+
+    @property
+    def vector(self) -> str:
+        return self.wells[0].vector
+
+    @property
+    def enzyme(self) -> str:
+        return self.wells[0].enzyme
+
+    @property
+    def assembly_product(self) -> str:
+        return self.wells[0].assembly_product
+
+    @property
+    def vector_ng_ul(self) -> Optional[float]:
+        return self.wells[0].vector_ng_ul
+
+    @property
+    def buffer_stock_x(self) -> float:
+        return self.wells[0].buffer_stock_x
+
+    @property
+    def reactions(self) -> int:
+        return sum(row.reactions for row in self.wells)
+
+    @property
+    def unpinned(self) -> bool:
+        return self.wells[0].unpinned
+
+    @property
+    def load_ul(self) -> float:
+        return math.fsum(row.load_ul for row in self.wells)
+
+    @property
+    def prepare_ul(self) -> float:
+        return self.load_ul * (1 + self.excess_pct / 100)
+
+    def contents(self) -> str:
+        return self.wells[0].contents()
+
+    def component_volumes(self) -> List[Optional[float]]:
+        """Unrounded tube ingredients, in the same order as ``RecipeRow.components``."""
+        factor = 1 + self.excess_pct / 100
+        return [None if any(getattr(row, field) is None for row in self.wells)
+                else math.fsum(getattr(row, field) for row in self.wells) * factor
+                for field in _RECIPE_VOLUMES]
+
+    def components(self) -> List[Tuple[str, str, str]]:
+        """Tube volumes at 0.01 µL, with rounding shared by every renderer.
+
+        Independent ingredient rounding can print less than the printed total. Assign
+        the remaining hundredths to the largest fractional remainders instead, keeping
+        every ingredient within 0.01 µL of its exact amount and the printed sum exact.
+        This changes presentation only; dosing and saved per-well recipes stay exact.
+        """
+        names = self.wells[0].components()
+        volumes = self.component_volumes()
+        if any(value is None for value in volumes):
+            return [(key, name, "?") for key, name, _ in names]
+        if not math.isclose(math.fsum(volumes), self.prepare_ul, rel_tol=1e-10,
+                            abs_tol=1e-9):
+            raise ValueError("master-mix ingredients do not sum to the preparation volume")
+        units = [value * 100 for value in volumes]
+        rounded = [math.floor(value) for value in units]
+        # Match the displayed total exactly: rounding the binary float after multiplying
+        # by 100 can take the opposite half-tie from formatting it at two decimals.
+        total_hundredths = int(Decimal(f"{self.prepare_ul:.2f}") * 100)
+        remaining = total_hundredths - sum(rounded)
+        rank = sorted(range(len(units)), key=lambda i: units[i] - rounded[i], reverse=True)
+        for i in rank[:remaining]:
+            rounded[i] += 1
+        return [(key, name, f"{amount / 100:.2f}")
+                for (key, name, _), amount in zip(names, rounded)]
+
+
+def preparation_rows(recipes: Sequence[RecipeRow], excess_pct: float) -> List[MixPreparation]:
+    """Group identical formulations into one preparation tube, across source wells.
+
+    A backbone name alone is insufficient: enzyme, stock concentration and ingredient
+    proportions must also match. Plain water wells are loaded directly and do not mint
+    a master mix. The percentage is explicit so rendering a saved run cannot borrow
+    today's allowance. Old policies record zero when no allowance was planned.
+    """
+    _check_preparation_excess(excess_pct)
+    grouped: Dict[tuple, List[RecipeRow]] = {}
+    for row in recipes:
+        if row.is_water:
+            continue
+        if not math.isfinite(row.load_ul) or row.load_ul <= 0:
+            raise ValueError(f"master-mix well {row.at} must have a positive finite load")
+        # Equivalent floating-point scaling of two aliquots must not split one recipe.
+        # Twelve decimal places is far below the precision of any recorded stock.
+        fractions = tuple(None if getattr(row, field) is None else
+                          round(getattr(row, field) / row.load_ul, 12)
+                          for field in _RECIPE_VOLUMES)
+        key = (row.vector, row.enzyme, row.vector_bp, row.vector_ng_ul,
+               row.assembly_product, row.buffer_stock_x, fractions)
+        grouped.setdefault(key, []).append(row)
+    return [MixPreparation(tuple(rows), excess_pct) for rows in grouped.values()]
+
+
 def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mapping[str, float],
              policy: EchoPolicy, enzyme_by_vector: Mapping[str, str],
              taken: Sequence[SourceWell] = (),
@@ -973,17 +1105,16 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
 
     Splitting divides that backbone's constructs between wells as evenly as the reaction
     count allows. Every well of a split mix carries the same recipe and the same headroom;
-    they are the same mix in two tubes, not two mixes.
+    they are aliquots of the same preparation tube, not separately prepared mixes.
 
     ``water_nl`` is each construct's pad, so the water well is sized from what is actually
     drawn rather than from a guess. It gets the same headroom for the same reason -- it is
     the last well to be surveyed on many transfers.
 
-    ``plate_of`` maps each construct to the source plate its fragments are on, and reagents
-    are laid out **per plate**: one water well and one mix well per backbone on each plate
-    that has reactions. That is not a convenience -- a reaction draws its eBlocks and its
-    mix into one destination well in one pass, so a mix on a plate the run is not addressing
-    is a reaction with no enzyme. Omitting it puts everything on one unnamed plate, which is
+    ``plate_of`` maps each construct to the DNA source plate supplying its reagents.
+    Reagents are laid out per plate, with one water well and as many mix wells per
+    backbone as its draws require. For multi-pass reactions the caller selects the final
+    fragment plate. Omitting the mapping puts everything on one unnamed plate, which is
     what an order-time feasibility check has.
 
     **``taken`` is every well that holds something, not every well that holds something of

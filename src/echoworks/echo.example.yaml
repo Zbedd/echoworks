@@ -28,7 +28,7 @@ instrument:
 #
 # `mix_headroom_ul` is what a mix well is left holding when the run finishes, on top of the
 # dead volume. Zero is not safe: the last transfer would land exactly on the survey
-# threshold. It also absorbs pipetting error in making the mix. It is a FLOOR, not the final
+# threshold. Preparation losses have a separate allowance in `master_mix`. It is a FLOOR, not the final
 # number, because a glycerol-bearing mix cannot be drawn as low as water (see `master_mix`).
 #
 # `reagent_row` is which row the master mix and water go in. `max_reagent_wells` is how far
@@ -115,6 +115,9 @@ dosing:
 #     vector_ul = vector_fmol / (ng_per_ul / (bp * da_per_bp + end_correction_da) * 1e6)
 #     water_ul  = mix_ul - buffer_ul - enzyme_ul - ligase_ul - vector_ul
 master_mix:
+  # Make one tube per formulation, then load the listed aliquots. Excess remains in
+  # the tube to cover preparation and pipetting losses; source-well loads stay unchanged.
+  preparation_excess_pct: 10.0
   # 10x buffer, so buffer is reaction_ul / 10.
   buffer_stock_x: 10
 

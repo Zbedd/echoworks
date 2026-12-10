@@ -200,45 +200,38 @@ def _chemistry_section(policy, enzymes: Sequence[str],
 
 
 def _mix_recipe_section(policy, recipes: Sequence["echo_mod.RecipeRow"]) -> List[str]:
-    """What to pipette into each reagent well, rendered from ``echo.recipe_rows``.
+    """One tube recipe per formulation, then the source-well aliquots to load.
 
-    **This is the number the order never printed.** The picklist says how much mix to
-    DRAW; nothing said how much to MAKE, so the one function that knew -- and knew the well
-    could not hold it -- was never called, never tested, and its `load_ul` targeted exactly
-    the plate's minimum working volume, leaving the last transfer on the survey threshold.
-
-    **It computes nothing.** The rows arrive already scaled to the volume each well is
-    loaded to, from the one derivation ``worksheet.emit`` also hands to
-    ``figure.write_echo_summary``. That is not tidiness: the summary page draws the same
-    recipe beside the plate maps, and a table and a picture of one mix that disagree by a
-    rounding choice are two documents a bench has no way to choose between. Even the
-    formatted strings come from ``RecipeRow.components`` -- see there.
+    ``echo.preparation_rows`` owns pooling, excess and ingredient rounding for both
+    Markdown and PDF. Keeping the two tables separate prevents a tube preparation from
+    being mistaken for the amount that belongs in a single ECHO source well.
     """
-    # ONE table, one row per reagent well, rather than a table per well. The per-well
-    # tables repeated a five-row recipe whose numbers barely move between backbones -- on
-    # the r09 plate, four near-identical tables and two of them the same vector -- which
-    # buries the one column a person actually pipettes from. The per-reaction column is
-    # gone with them: `_chemistry_section` states a reaction's composition once, and
-    # "make µL" is what this section is for.
+    preparations = echo_mod.preparation_rows(recipes, policy.preparation_excess_pct)
     lines = ["## Master mix — what to make", "",
-             f"µL to make, per reagent well. Each mix well is loaded to "
-             f"**{policy.min_working_ul:g} µL dead volume + its headroom + its draws**, so "
-             f"it does not finish the run sitting on the survey threshold; the headroom is "
-             f"that mix's glycerol figure where that exceeds the configured "
-             f"{policy.mix_headroom_ul:g} µL floor, and the water well uses the floor. A "
-             f"backbone whose mix will not fit one well is split across several, each "
-             f"carrying the same recipe.", "",
-             f"| well | contents | rxns | load | water | {policy.buffer_stock_x:g}x buffer "
+             "Prepare each listed master mix once in one tube, mix, then aliquot the "
+             "amounts in the loading table. Ingredient volumes are µL.", "",
+             f"Preparation includes **{policy.preparation_excess_pct:g}% excess** above "
+             "the total source-well loads for preparation and pipetting losses. Leave "
+             "the excess in the tube; do not add it to the listed well loads. Each well's "
+             f"load already includes **{policy.min_working_ul:g} µL dead volume + its "
+             "headroom + its draws**.", "",
+             f"| tube | contents | rxns | prepare | water | {policy.buffer_stock_x:g}x buffer "
              f"| vector | enzyme | T4 ligase |",
              "|---|---|---|---|---|---|---|---|---|"]
-    for row in recipes:
-        # The enzyme cell carries its catalogue product before the volume: the enzyme is a
-        # property of the backbone, so the column has to say which one this row got.
-        cells = [value if key != "enzyme" or row.is_water else f"{what} {value}"
+    tube_for = {}
+    for index, row in enumerate(preparations, 1):
+        tube = f"MM{index}"
+        tube_for.update((well.at, tube) for well in row.wells)
+        cells = [value if key != "enzyme" else f"{what} {value}"
                  for key, what, value in row.components()]
-        lines.append(f"| {row.at} | {row.contents()} | {row.reactions} "
-                     f"| {row.load_ul:.1f} | " + " | ".join(cells) + " |")
-    lines.append("")
+        lines.append(f"| {tube} | {row.contents()} | {row.reactions} "
+                     f"| {row.prepare_ul:.2f} | " + " | ".join(cells) + " |")
+    lines += ["", "### Load the source wells", "",
+              "| well | contents | load µL |", "|---|---|---|"]
+    for row in recipes:
+        contents = "water" if row.is_water else f"{tube_for[row.at]} ({row.vector})"
+        lines.append(f"| {row.at} | {contents} | {row.load_ul:.2f} |")
+    lines += [""]
     unpinned = sorted({row.vector for row in recipes if row.unpinned})
     if unpinned:
         # Reported rather than skipped: a missing row here reads as a well that needs

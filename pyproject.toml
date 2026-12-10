@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "echoworks"
-version = "0.1.0"
+version = "0.1.1"
 description = "Golden Gate on an acoustic dispenser: what to pipette, how much, and into which well"
 requires-python = ">=3.10"
 # THE CORE DECLARES NOTHING. It takes objects and Mappings and returns objects, so a lab

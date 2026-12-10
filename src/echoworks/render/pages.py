@@ -46,6 +46,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .. import echo as echo_mod
 from . import theme as theme_mod
 
 
@@ -526,8 +527,8 @@ def _input_legend(plt, theme, grid: _InputGrid, plan, policy,
     for entry in plan.wells:
         if grid.plate is not None and entry.plate != grid.plate:
             continue
-        label = (f"water {entry.well} — load {entry.load_ul:.1f} µL" if entry.is_water
-                 else f"{entry.vector} mix {entry.well} — load {entry.load_ul:.1f} µL "
+        label = (f"water {entry.well} — load {entry.load_ul:.2f} µL" if entry.is_water
+                 else f"{entry.vector} mix {entry.well} — load {entry.load_ul:.2f} µL "
                       f"({entry.reactions} rxn)")
         handles.append(plt.Line2D([], [], marker="o", linestyle="", markersize=8,
                                   markerfacecolor=colours[entry.at],
@@ -726,34 +727,21 @@ _RECIPE_ROW_IN = 0.26
 
 
 def _recipe_table(recipes: Sequence, policy) -> Tuple[List[str], List[List[str]]]:
-    """``(headers, rows)`` for the recipe table -- **a table, not a checklist.**
-
-    Every cell of every volume column is a string ``echo.RecipeRow.components`` formatted,
-    which is the same call ``write._mix_recipe_section`` builds the markdown table from. The
-    two documents therefore round identically by construction rather than by both happening
-    to use one decimal place.
-
-    Two columns are collapsed against the markdown's and it is deliberate: the backbone's
-    length is not something anybody pipettes by, and the enzyme's catalogue name becomes the
-    COLUMN HEADING wherever the plate uses one enzyme -- which is every plate so far --
-    instead of being repeated down a column. Both are in
-    ``<order>_cloning_instructions.md`` in full; this is the sheet, not the record.
-    """
-    products = {row.assembly_product for row in recipes if not row.is_water}
+    """Tube ingredients, using the same pooled amounts and rounding as the instructions."""
+    preparations = echo_mod.preparation_rows(recipes, policy.preparation_excess_pct)
+    products = {row.assembly_product for row in preparations}
     enzyme = products.pop() if len(products) == 1 else "enzyme"
-    qualify = len({row.at.plate for row in recipes}) > 1
-    headers = ["well", "contents", "ng/µL", "rxn", "load", "water",
+    headers = ["tube", "contents", "ng/µL", "rxn", "make", "water",
                f"{policy.buffer_stock_x:g}x buffer", "vector", enzyme, "T4 ligase"]
     rows: List[List[str]] = []
-    for row in recipes:
+    for index, row in enumerate(preparations, 1):
         volumes = {key: value for key, _what, value in row.components()}
-        if enzyme == "enzyme" and not row.is_water:
+        if enzyme == "enzyme":
             volumes["enzyme"] = f"{row.assembly_product} {volumes['enzyme']}"
         rows.append([
-            str(row.at) if qualify else row.at.well,
-            "water" if row.is_water else row.vector,
+            f"MM{index}", row.vector,
             "—" if row.vector_ng_ul is None else f"{row.vector_ng_ul:g}",
-            str(row.reactions), f"{row.load_ul:.1f}",
+            str(row.reactions), f"{row.prepare_ul:.2f}",
             volumes["water"], volumes["buffer"], volumes["vector"],
             volumes["enzyme"], volumes["ligase"]])
     return headers, rows
@@ -794,15 +782,32 @@ def _recipe_width(widths: Sequence[int], size: float) -> float:
 
 def _recipe_height(recipes: Sequence, policy) -> float:
     """Inches the recipe sheet needs. Measured before the page is sized, never after."""
-    notes = 3 + (3 if any(row.unpinned for row in recipes) else 0)
-    return (0.52 + _RECIPE_ROW_IN * (len(recipes) + 1) + 0.22
-            + notes * _RECIPE_LINE_IN)
+    _, rows = _recipe_table(recipes, policy)
+    return (0.52 + _RECIPE_ROW_IN * (len(rows) + 1) + 0.22
+            + len(_recipe_notes(recipes, policy)) * _RECIPE_LINE_IN)
+
+
+def _recipe_notes(recipes: Sequence, policy) -> List[str]:
+    """Loading instructions are separate from tube amounts and sized before drawing."""
+    preparations = echo_mod.preparation_rows(recipes, policy.preparation_excess_pct)
+    tube_for = {well.at: f"MM{index}" for index, row in enumerate(preparations, 1)
+                for well in row.wells}
+    notes = ["Prepare each mix once in one tube; mix, then aliquot as listed below.",
+             f"Tube amounts include {policy.preparation_excess_pct:g}% preparation excess; "
+             "leave excess in the tube.",
+             "Load source wells (µL; includes each well's dead volume and headroom):"]
+    for row in recipes:
+        contents = "water" if row.is_water else f"{tube_for[row.at]} ({row.vector})"
+        notes.append(f"  {row.at}: {row.load_ul:.2f} µL {contents}")
+    if any(row.unpinned for row in recipes):
+        notes += ["? = no pinned backbone map; see the backbone's entry."]
+    return notes
 
 
 
 def _draw_recipe_sheet(figure, plt, theme, width_in: float, height_in: float,
                        x_in: float, top_in: float, recipes: Sequence, policy) -> None:
-    """The recipe as a table: one row per reagent well, one column per thing pipetted.
+    """One preparation row per formulation, followed by its source-well loading amounts.
 
     **A table rather than a worked-through checklist.** The block form spent seven lines per
     well and most of the column on nothing, and reading across two mixes to compare a volume
@@ -838,15 +843,7 @@ def _draw_recipe_sheet(figure, plt, theme, width_in: float, height_in: float,
         rule(y - 0.06, 0.5, alpha=0.40)
 
     y += 0.22
-    notes = [f"µL to make. Each well is loaded to {policy.min_working_ul:g} µL dead volume "
-             f"+ its headroom + its draws, so it does not",
-             "finish the run sitting on the survey threshold. A backbone whose mix will not "
-             "fit one well is",
-             "split across several, each carrying this recipe."]
-    if any(row.unpinned for row in recipes):
-        notes += ["", "? = no pinned backbone map, so the vector and water split cannot be "
-                      "computed —", "see that backbone's entry."]
-    for note in notes:
+    for note in _recipe_notes(recipes, policy):
         figure.text(x_in / width_in, at(y), note, va="top",
                     fontsize=theme.pt("annotation"), color=theme["ink_secondary"])
         y += _RECIPE_LINE_IN

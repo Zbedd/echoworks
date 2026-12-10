@@ -92,6 +92,14 @@ You get a folder called `echo_<timestamp>`:
 Keep `run.lock.yaml`. Six months later it is the only thing that says how the plate was
 dosed.
 
+Master mixes are prepared once per formulation in a tube, then aliquoted into the
+listed source wells. The tube recipe includes the configured
+`master_mix.preparation_excess_pct` allowance above the combined well loads for
+pipetting losses. Well loads already include dead volume and headroom; the extra
+preparation stays in the tube and does not change the picklist or the well capacity.
+The shipped `echo.example.yaml` chooses the allowance for new jobs. Old locks with
+no preparation allowance retain zero when replayed.
+
 ## Special cases
 
 All of these are flags on `build`. There is no third command.
