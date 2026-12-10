@@ -76,7 +76,11 @@ def write(job: Job, out_dir: Path) -> Tuple[Path, Path, Path]:
                             + [reaction.backbone] + pieces)
 
     config = out_dir / "echo.yaml"
-    config.write_text(yaml.safe_dump(job.policy.to_params(), sort_keys=True))
+    params = job.policy.to_params()
+    if job.pass_order:
+        # The source sheet cannot express mounting order, which decides where the mix is.
+        params["job"] = {"pass_order": list(job.pass_order)}
+    config.write_text(yaml.safe_dump(params, sort_keys=True))
     return sheet, recipe, config
 
 

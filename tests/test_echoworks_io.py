@@ -171,6 +171,61 @@ def test_a_job_survives_the_round_trip(plate, tmp_path):
     assert write_mod.round_trips(_job(plate), tmp_path / "rt") == []
 
 
+def test_pass_order_survives_the_files_without_extra_arguments(plate, tmp_path):
+    """The mounting order decides where mix lives and must travel with the saved job."""
+    from dataclasses import replace
+
+    original = _job(plate)
+    job = replace(original, tubes=tuple(
+        replace(t, plate="PLATE2") if t.name == "b" else t for t in original.tubes),
+        pass_order=("PLATE2", "PLATE1"))
+    sheet, recipe, config = write_mod.write(job, tmp_path / "rt")
+    reread, _ = read_mod.read([sheet], recipe, config, destination_plate=job.destination_plate)
+    assert reread.pass_order == ("PLATE2", "PLATE1")
+    assert reread.dosing_key() == job.dosing_key()
+    assert write_mod.round_trips(job, tmp_path / "checked") == []
+
+
+def test_standalone_build_emits_each_source_pass_and_adds_mix_last(plate, tmp_path):
+    """A reaction spanning source plates gets no enzyme before its last DNA fragment."""
+    import csv
+    from dataclasses import replace
+
+    original = _job(plate)
+    job = replace(original, tubes=tuple(
+        replace(t, plate="PLATE2") if t.name in {"b", "c"} else t
+        for t in original.tubes), pass_order=("PLATE1", "PLATE2"))
+    out = tmp_path / "multipass"
+    written = build_mod.build(job, out, "20261210T000000Z")
+    picklists = sorted(p for p in written if p.suffix == ".csv")
+    assert len(picklists) == 2
+    assert not (out / "echo.csv").exists()
+    rows = [list(csv.DictReader(p.open())) for p in picklists]
+    assert [{r["Source Plate Name"] for r in batch} for batch in rows] == [
+        {"PLATE1"}, {"PLATE2"}]
+    assert all(r["Source Well"] == "A1" for r in rows[0])
+    totals = {}
+    for batch in rows:
+        for row in batch:
+            well = row["Destination Well"]
+            totals[well] = totals.get(well, 0) + float(row["Transfer Volume"])
+    assert totals == {"B1": 2000, "B2": 2000}
+    lock = yaml.safe_load((out / "run.lock.yaml").read_text())
+    assert lock["pass_order"] == ["PLATE1", "PLATE2"]
+    instructions = (out / "instructions.md").read_text()
+    assert "Two-pass run" in instructions
+    assert "| 2 | `PLATE2` |" in instructions
+
+
+def test_a_withdrawn_reagent_plate_config_cannot_be_silently_ignored(plate):
+    config = plate / "echo.yaml"
+    params = yaml.safe_load(config.read_text())
+    params["job"] = {"reagent_plate": "MIX"}
+    config.write_text(yaml.safe_dump(params))
+    with pytest.raises(read_mod.ReadError, match="separate reagent plates are not supported"):
+        _job(plate)
+
+
 def test_the_round_trip_notices_a_field_it_cannot_carry(plate, tmp_path):
     """A guard on the guard: an invariant that cannot fail is not an invariant.
 

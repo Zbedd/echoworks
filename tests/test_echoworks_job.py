@@ -234,6 +234,12 @@ def test_a_pass_order_naming_an_unused_plate_is_refused(policy):
         _two_plate_job(policy, pass_order=("OLD", "NEW", "TYPO"))
 
 
+def test_a_pass_order_naming_a_plate_twice_is_refused(policy):
+    """A repeated mount must not produce a second picklist carrying the same transfers."""
+    with pytest.raises(JobError, match="more than once"):
+        _two_plate_job(policy, pass_order=("OLD", "NEW", "NEW"))
+
+
 def test_without_a_pass_order_a_straddling_reaction_is_still_refused(policy):
     """At order time the plates are a proposal, so a straddle is a layout bug and not a
     plate swap. The refusal has to survive the feature that relaxes it."""

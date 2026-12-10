@@ -110,9 +110,9 @@ error rather than a skip. A typo that silently matched nothing would build the r
 were trying to remove.
 
 **The shipment came on more than one plate.** Repeat `--sheet`. A source well is a plate plus
-a well everywhere in this package, so several plates is not a special case. It lays out a
-reagent row on each. The one thing it refuses is a reaction whose fragments sit on two
-different plates, because the instrument fills a destination well in a single pass.
+a well everywhere in this package. By default reagents occupy the final DNA source plate
+used by each reaction. Declare a `job.pass_order` list in the ECHO config to fill reactions
+across plate swaps; emitted picklists then contain one source plate each, in that order.
 
 ```
 echoworks build --sheet plate_a.csv --sheet plate_b.csv

@@ -367,8 +367,15 @@ def read(sheets: Sequence[Path], recipe: Path, config: Path, *,
     """
     import yaml
 
-    policy = EchoPolicy.from_mapping(
-        yaml.safe_load(Path(config).read_text()) or {})
+    params = yaml.safe_load(Path(config).read_text()) or {}
+    policy = EchoPolicy.from_mapping(params)
+    workflow = params.get("job", {})
+    if not isinstance(workflow, Mapping):
+        raise ReadError("echo config job must be a mapping")
+    if workflow.get("reagent_plate") is not None:
+        raise ReadError("separate reagent plates are not supported; use free wells on DNA source plates")
+    if not pass_order:
+        pass_order = workflow.get("pass_order", ())
     tubes = read_sheet(sheets)
     reactions = read_recipe(Path(recipe))
 

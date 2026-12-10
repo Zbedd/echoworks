@@ -523,6 +523,8 @@ def rank_passes(in_use: Sequence[str], pass_order: Sequence[str]) -> Dict[str, i
     on the deck, which is a reaction with no enzyme and a picklist that still looks right.
     """
     used = sorted(set(in_use))
+    if len(set(pass_order)) != len(pass_order):
+        raise ValueError("the pass order names a source plate more than once")
     rank = {name: i for i, name in enumerate(pass_order)}
     unranked = [name for name in used if name not in rank]
     if unranked:

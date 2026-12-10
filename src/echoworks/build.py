@@ -8,7 +8,7 @@ ordinary.
 
 ## What it writes
 
-    echo.csv            the picklist the instrument eats
+    echo.csv            the single-pass picklist, or one echo_pass*.csv per source pass
     wells.md            what the bench reads standing at the plate
     instructions.md     the reaction, the mix to make, the incubation
     *_plate_map.png     the source plate and the destination plate
@@ -65,11 +65,13 @@ def build(job: Job, out_dir: Path, stamp: str, *,
             job.enzyme_by_vector(), destination_plate=job.destination_plate,
             source_names=job.source_names(), concentrations=job.concentrations(),
             occupied=job.all_occupied(),
-            overwrite_reagent_wells=job.overwrite_reagent_wells)
+            overwrite_reagent_wells=job.overwrite_reagent_wells,
+            pass_order=job.pass_order)
     except (ValueError, KeyError) as exc:
         raise BuildError(f"{type(exc).__name__}: {exc}" if isinstance(exc, KeyError)
                          else str(exc)) from exc
     rows = inserts + mix
+    steps = plates.passes(rows, plan, job.pass_order) if job.pass_order else []
 
     if check_fidelity:
         from . import fidelity as fidelity_mod
@@ -100,6 +102,7 @@ def build(job: Job, out_dir: Path, stamp: str, *,
         "echoworks": _version(),
         "echo": job.policy.to_params(),
         "destination_plate": job.destination_plate,
+        "pass_order": list(job.pass_order),
         "destinations": job.destinations(),
         # Whether the check RAN, not only what it found: a lock silent about it cannot be
         # told from one written before the check existed.
@@ -115,22 +118,32 @@ def build(job: Job, out_dir: Path, stamp: str, *,
     (out_dir / "run.lock.yaml").write_text(yaml.safe_dump(lock, sort_keys=True))
     written.append(out_dir / "run.lock.yaml")
 
-    picklist = out_dir / "echo.csv"
-    _write_csv(picklist, plates.PICKLIST_COLUMNS, rows)
-    written.append(picklist)
+    if len(steps) > 1:
+        # A file is one mounted source plate. A combined file beside these would expose
+        # a second way to run the same transfers and make partial execution ambiguous.
+        for index, step in enumerate(steps, 1):
+            picklist = out_dir / f"echo_pass{index}_{_slug(step.plate)}.csv"
+            selected = [r for r in rows if r[plates.SOURCE_PLATE] == step.plate]
+            _write_csv(picklist, plates.PICKLIST_COLUMNS, selected)
+            written.append(picklist)
+    else:
+        picklist = out_dir / "echo.csv"
+        _write_csv(picklist, plates.PICKLIST_COLUMNS, rows)
+        written.append(picklist)
 
     (out_dir / "wells.md").write_text(_wells_report(job, plan, wells_prologue))
     written.append(out_dir / "wells.md")
 
     text = instructions_mod.render(
         job.policy, job.fragment_counts(), "plate", plan, mix_nl, recipes,
-        extra=extra_instructions)
+        passes=steps, extra=extra_instructions)
     (out_dir / "instructions.md").write_text(text)
     written.append(out_dir / "instructions.md")
 
-    for label in sorted({p.plate_name for p in job.placements()}):
+    source_plates = {p.plate_name for p in job.placements()}
+    for label in sorted(source_plates):
         on_plate = [p for p in job.placements() if p.plate_name == label]
-        suffix = f"_{_slug(label)}" if len({p.plate_name for p in job.placements()}) > 1 else ""
+        suffix = f"_{_slug(label)}" if len(source_plates) > 1 else ""
         written.append(pages.write_input_plate_map(
             out_dir / f"source_plate{suffix}.png", label, on_plate, plan, job.policy))
     written.append(pages.write_output_plate_map(
