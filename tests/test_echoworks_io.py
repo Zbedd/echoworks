@@ -104,6 +104,77 @@ def test_a_plate_from_three_files_emits_a_picklist(plate, tmp_path):
         totals[row["Destination Well"]] += float(row["Transfer Volume"])
     assert set(totals) == {"B1", "B2"}
     assert all(abs(v - 2000.0) < 1e-6 for v in totals.values()), totals
+    lock = yaml.safe_load((tmp_path / "out" / "run.lock.yaml").read_text())
+    assert "reaction_volumes" not in lock
+    assert "mix source" not in (tmp_path / "out" / "wells.md").read_text()
+
+
+def test_standalone_reports_resolved_volumes_and_distinct_mix_draws(plate, tmp_path, monkeypatch):
+    """One backbone can have two formulations. Every output must identify the right one."""
+    import csv
+
+    from matplotlib.figure import Figure
+    from echoworks.plates import transfer_digest
+
+    config = yaml.safe_load((plate / "echo.yaml").read_text())
+    config["dosing"]["overflow_reaction_ul"] = 2.5
+    (plate / "echo.yaml").write_text(yaml.safe_dump(config))
+    (plate / "source_sheet.csv").write_text(
+        "name,plate,well,bp,ng_per_ul\na,PLATE1,A1,1000,10\n"
+        "b,PLATE1,A2,900,10\nc,PLATE1,A3,500,10\n")
+    (plate / "recipe.csv").write_text(
+        "reaction,label,backbone,f1,f2\nB1,larger,MY_VECTOR,a,b\n"
+        "B2,smaller,MY_VECTOR,c,\nB3,medium,MY_VECTOR,b,\n")
+    job = _job(plate)
+    assert write_mod.round_trips(job, tmp_path / "roundtrip") == []
+
+    maps = {}
+    savefig = Figure.savefig
+
+    def record_text(figure, path, *args, **kwargs):
+        labels = [text.get_text() for axis in figure.axes for text in axis.texts]
+        legend = [text.get_text() for key in figure.legends for text in key.get_texts()]
+        maps[Path(path).name] = (labels, legend)
+        return savefig(figure, path, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", record_text)
+    out = tmp_path / "out"
+    build_mod.build(job, out, "20261214T000000Z")
+    lock = yaml.safe_load((out / "run.lock.yaml").read_text())
+    assert lock["echo"]["dosing"]["overflow_reaction_ul"] == 2.5
+    expected = {"B1": 2.5, "B2": 2, "B3": 2}
+    assert lock["reaction_volumes"] == [
+        {"plate": "PCR96-1", "well": well, "volume_ul": size}
+        for well, size in expected.items()]
+    with (out / "echo.csv").open() as handle:
+        rows = list(csv.DictReader(handle))
+    assert lock["transfer_sha256"] == transfer_digest(rows[::-1])
+    assert lock["transfer_sha256"] != transfer_digest([*rows, rows[0]])
+    mixes = {entry["well"] for entry in lock["reagent_wells"] if entry["holds"] != "water"}
+    assert len(mixes) == 2
+    wells = (out / "wells.md").read_text()
+    instructions = (out / "instructions.md").read_text()
+    labels, destination_legend = maps["destination_plate.png"]
+    sources, source_legend = maps["source_plate.png"]
+    assert "plate's largest insert" not in instructions
+    for label, well in job.destinations().items():
+        size = expected[well]
+        transfers = [row for row in rows if row["Destination Well"] == well]
+        assert sum(float(row["Transfer Volume"]) for row in transfers) == size * 1000
+        mix, = [row for row in transfers
+                if f"{row['Source Plate Name']}:{row['Source Well']}" in mixes]
+        source = f"{mix['Source Plate Name']}:{mix['Source Well']}"
+        draw = float(mix["Transfer Volume"])
+        summary, = [line for line in wells.splitlines()
+                    if line.startswith(f"| {label} | {well} |")]
+        assert summary.endswith(f"| {source} | {draw:g} | {size:g} |")
+        assert f"{label}\n{size:g} µL" in labels
+        assert f"MY_VECTOR\n{size:g} µL rxn" in sources
+        for legend in (source_legend, destination_legend):
+            assert any(f"{draw / 1000:g} µL draw for {size:g} µL" in row for row in legend)
+        assert (f"| {source} | MY_VECTOR | {1 if size == 2.5 else 2} | {size:g} | "
+                f"{draw / 1000:g} | {size / 10:.3f} | BsaI-HFv2 {size * .06:.3f} | "
+                f"{size / 10:.3f} |") in instructions
 
 
 # -- the refusals that stand in for the sequence join ---------------------------------------
@@ -127,13 +198,24 @@ def test_a_sheet_with_neither_length_nor_sequence_is_refused(plate):
         _job(plate)
 
 
-def test_a_half_measured_sheet_is_refused(plate):
+@pytest.mark.parametrize("column", ["ng_per_ul", "yield_ng"])
+def test_a_half_measured_sheet_is_refused(plate, column):
     """One plate cannot be half measured: nothing in the picklist would say which tubes were
     dosed off a number and which off an assumption."""
     text = (plate / "source_sheet.csv").read_text().replace(",20\n", ",\n", 1)
-    (plate / "source_sheet.csv").write_text(text)
+    (plate / "source_sheet.csv").write_text(text.replace("ng_per_ul", column))
     with pytest.raises(read_mod.ReadError, match="half measured"):
         _job(plate)
+
+
+def test_complete_or_absent_yields_remain_valid(plate):
+    sheet = plate / "source_sheet.csv"
+    text = sheet.read_text().replace("ng_per_ul", "yield (ng)")
+    sheet.write_text(text)
+    job = _job(plate)
+    assert all(t.ng_per_ul == 20 / job.policy.resuspension_ul for t in job.tubes)
+    sheet.write_text(text.replace(",20\n", ",\n"))
+    assert not _job(plate).measured
 
 
 def test_a_column_matched_by_position_is_never_accepted(plate):

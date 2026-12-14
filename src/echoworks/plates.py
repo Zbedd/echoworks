@@ -29,8 +29,10 @@ would put the whole repo behind an import of this package.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import string
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import echo as echo_mod
@@ -300,11 +302,35 @@ PICKLIST_COLUMNS = (SOURCE_PLATE, SOURCE_WELL, DESTINATION_PLATE, DESTINATION_WE
                     TRANSFER_VOLUME)
 
 
+def transfer_digest(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Bind the verified transfers to the lock, independent of CSV order and pass splits.
+
+    Equal well totals can conceal swapped sources or compensating edits. Keep repeated
+    rows and both plate names, while accepting equivalent well and number spellings.
+    """
+    records = sorted((row[SOURCE_PLATE], echo_mod.well_name(row[SOURCE_WELL]),
+                      row[DESTINATION_PLATE], echo_mod.well_name(row[DESTINATION_WELL]),
+                      float(row[TRANSFER_VOLUME])) for row in rows)
+    encoded = json.dumps(records, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _measurements(concentrations):
+    """Direct callers must not lose measured stock to an A01/A1 spelling difference."""
+    measured = {}
+    for (plate, well), value in (concentrations or {}).items():
+        address = echo_mod.SourceWell(plate, echo_mod.well_name(well))
+        if address in measured:
+            raise ValueError(f"{address}: duplicate concentration for one source well")
+        measured[address] = value
+    return measured
+
+
 def picklist(placements: Sequence[Placement], destinations_by_label: Mapping[str, str],
              vector_by_label: Mapping[str, str], policy: EchoPolicy,
              enzyme_by_vector: Mapping[str, str], *,
              destination_plate: str, source_names: Mapping[int, str],
-             concentrations: Optional[Mapping[str, float]] = None,
+             concentrations: Optional[Mapping[echo_mod.SourceWell, float]] = None,
              occupied: Sequence["echo_mod.SourceWell"] = (),
              overwrite_reagent_wells: bool = False,
              pass_order: Sequence[str] = ()) -> List[Dict[str, Any]]:
@@ -324,7 +350,7 @@ def picklist_parts(placements: Sequence[Placement],
                    vector_by_label: Mapping[str, str], policy: EchoPolicy,
                    enzyme_by_vector: Mapping[str, str], *,
                    destination_plate: str, source_names: Mapping[int, str],
-                   concentrations: Optional[Mapping[str, float]] = None,
+                   concentrations: Optional[Mapping[echo_mod.SourceWell, float]] = None,
                    occupied: Sequence["echo_mod.SourceWell"] = (),
                    overwrite_reagent_wells: bool = False,
                    pass_order: Sequence[str] = (),
@@ -383,7 +409,7 @@ def picklist_parts(placements: Sequence[Placement],
     before the first of them. The recipe is unchanged: what a well holds is decided by the
     backbone and the draw count, not by which run empties it.
     """
-    measured = dict(concentrations or {})
+    measured = _measurements(concentrations)
     names = {int(k): str(v) for k, v in source_names.items()}
 
     def at(placement: Placement) -> echo_mod.SourceWell:
@@ -423,12 +449,14 @@ def picklist_parts(placements: Sequence[Placement],
 
     rows: List[Dict[str, Any]] = []
     insert_nl: Dict[str, float] = {}
+    nonmix: Dict[str, List[Tuple[echo_mod.SourceWell, float]]] = {}
     for label in destinations_by_label:
         for placement in by_construct.get(label, []):
             where = at(placement)
             ng_per_ul = measured.get(where, policy.eblock_stock_ng_ul)
             volume = policy.insert_nl(len(placement.sequence), ng_per_ul)
             insert_nl[label] = insert_nl.get(label, 0.0) + volume
+            nonmix.setdefault(label, []).append((where, volume))
             rows.append({
                 SOURCE_PLATE: where.plate,
                 SOURCE_WELL: where.well,
@@ -439,18 +467,18 @@ def picklist_parts(placements: Sequence[Placement],
 
     served = {label: code for label, code in vector_by_label.items() if label in insert_nl}
 
-    # WATER, and it is what lets one mix serve a backbone. Constructs differ in fragment
-    # count and length, so their inserts differ; topping every one up to the plate's largest
-    # makes insert+water constant, so the mix drawn as the remainder is constant too, so
-    # buffer and enzyme are constant. Without it the biggest insert takes the smallest mix
-    # and the dose swings by the same ratio -- with every reaction still landing on its
-    # nominal volume, which is what makes it invisible. See `echo.pad_target_nl`.
-    #
-    # The target is ONE number across every plate, not one per plate: it is what makes the
-    # mix draw a single constant, and two plates dosed to two targets would need two mixes
-    # of different composition for one backbone.
-    target = echo_mod.pad_target_nl(insert_nl)
-    pads = {label: echo_mod.pad_nl(insert_nl[label], target) for label in insert_nl}
+    # Legacy plates use one padding target across all backbones. With overflow
+    # enabled, choose a size per reaction before padding within each formulation.
+    # Both paths keep the insert transfers already emitted above.
+    volumes, draws = {}, {}
+    if policy.overflow_reaction_ul is None:
+        target = echo_mod.pad_target_nl(insert_nl)
+        pads = {label: echo_mod.pad_nl(amount, target) for label, amount in insert_nl.items()}
+        mix_draw = policy.mm_nl(target)
+    else:
+        volumes, draws, pads = echo_mod.resolve_reactions(
+            insert_nl, served, policy, enzyme_by_vector)
+        mix_draw = None
     # **Through `pads`, not a dict of the target repeated.** The check exists to catch a
     # padding bug, and `{label: target for label in insert_nl}` is constant by
     # construction -- it could only ever prove that this line had been written that way.
@@ -458,18 +486,18 @@ def picklist_parts(placements: Sequence[Placement],
     # the path, so a pad that does not close the gap is refused here rather than surviving
     # to `verify_picklist`'s reaction-total check on the far side of the row emitter.
     padded = {label: insert_nl[label] + pads[label] for label in insert_nl}
-    mix_draw = policy.mm_nl(target)
-
     # Reagent wells, per plate, INCLUDING the split of any mix too large for one well.
     plan = echo_mod.mix_plan(served, mix_draw, pads, policy, enzyme_by_vector,
                              taken=list(occupied) + [at(p) for p in placements],
                              plate_of={label: plate_of[label] for label in served},
-                             overwrite_reagent_wells=overwrite_reagent_wells)
+                             overwrite_reagent_wells=overwrite_reagent_wells,
+                             reaction_ul_by_label=volumes, mix_nl_by_label=draws)
 
     for label in destinations_by_label:
         if pads.get(label, 0.0) <= 0:
             continue                      # the construct that set the target needs none
         water = plan.water_well_for[plate_of[label]]
+        nonmix[label].append((water, pads[label]))
         rows.append({
             SOURCE_PLATE: water.plate,
             SOURCE_WELL: water.well,
@@ -480,7 +508,7 @@ def picklist_parts(placements: Sequence[Placement],
 
     # Kept as a check rather than deleted: it is what would catch a padding bug, and it is
     # the invariant the whole scheme rests on.
-    echo_mod.check_mix_is_coherent(served, padded)
+    echo_mod.check_mix_is_coherent(served, padded, reaction_ul_by_label=volumes)
     mix = []
     for label in destinations_by_label:
         if label not in served or not by_construct.get(label):
@@ -491,17 +519,23 @@ def picklist_parts(placements: Sequence[Placement],
             SOURCE_WELL: where.well,
             DESTINATION_PLATE: destination_plate,
             DESTINATION_WELL: destinations_by_label[label],
-            TRANSFER_VOLUME: mix_draw,
+            TRANSFER_VOLUME: draws.get(label, mix_draw),
         })
 
     # On the EMITTED rows, not on the arithmetic that made them -- the volumes are already
     # right by construction, and construction is what changes. See `echo.verify_picklist`.
+    plan = replace(plan, destination_plate=destination_plate,
+                   nonmix_by_label={label: tuple(items) for label, items in nonmix.items()})
+    # Legacy callers may pass a larger layout. Per-well plans must account
+    # for the entire requested mapping, including a label missing all its rows.
+    checked = destinations_by_label if volumes else {
+        label: well for label, well in destinations_by_label.items() if label in served}
     echo_mod.verify_picklist(
         rows + mix, plan,
         {label: len(group) for label, group in by_construct.items()},
-        {label: well for label, well in destinations_by_label.items() if label in served},
-        policy, source_plate=SOURCE_PLATE, source_well=SOURCE_WELL,
-        destination_well=DESTINATION_WELL, transfer_volume=TRANSFER_VOLUME,
+        checked, policy, source_plate=SOURCE_PLATE, source_well=SOURCE_WELL,
+        destination_plate=DESTINATION_PLATE, destination_well=DESTINATION_WELL,
+        transfer_volume=TRANSFER_VOLUME,
         # Which turns its check 4 from "one source plate per reaction" into "the mix lands
         # on the last pass". The rule is already true by construction from `plate_of`
         # above; it is re-checked on the emitted rows because construction is what changes.
@@ -597,28 +631,27 @@ def source_well_of(placement: Placement,
     A plate index with no name is a refusal, not a blank: an unnamed plate reaches the ECHO
     as an empty ``Source Plate Name`` and matches nothing on the deck.
     """
+    well = echo_mod.well_name(placement.well)
     if placement.plate_name:
-        return echo_mod.SourceWell(placement.plate_name, placement.well)
+        return echo_mod.SourceWell(placement.plate_name, well)
     names = dict(source_names or {})
     if placement.plate not in names:
         raise ValueError(
             f"placement {placement.construct} fragment {placement.fragment_index} is on "
             f"plate index {placement.plate} and nothing names that plate. An ECHO matches "
             f"`Source Plate Name` as a string; an unnamed plate matches nothing on the deck.")
-    return echo_mod.SourceWell(str(names[placement.plate]), placement.well)
+    return echo_mod.SourceWell(str(names[placement.plate]), well)
 
 
 def pad_target_for(placements: Sequence[Placement], policy: EchoPolicy,
-                   concentrations: Optional[Mapping[str, float]] = None,
+                   concentrations: Optional[Mapping[echo_mod.SourceWell, float]] = None,
                    source_names: Optional[Mapping[int, str]] = None) -> float:
-    """The plate's padded insert volume, derived the same way ``picklist_parts`` derives it.
+    """The plate-wide padding target used by fixed-volume runs.
 
-    A second caller needs this number to print the mix volume, and re-deriving it inline
-    would be two answers to one question -- the failure this module keeps warning about.
-    That extends to how a tube is ADDRESSED: both go through ``source_well_of``, so a
-    measured concentration cannot be found by one and missed by the other.
+    For plans with overflow enabled, use ``MixPlan.mix_nl_by_label`` instead.
+    A plate-wide target cannot represent several simultaneous formulations.
     """
-    measured = dict(concentrations or {})
+    measured = _measurements(concentrations)
     totals: Dict[str, float] = {}
     for placement in placements:
         where = source_well_of(placement, source_names)

@@ -86,20 +86,60 @@ def test_two_tubes_under_one_name_are_refused(policy):
                             Tube("a", "PLATE1", "A2", 400, 20.0)))
 
 
-def test_two_names_at_one_address_are_refused(policy):
+@pytest.mark.parametrize("second", ["A1", "a01", " A001 "])
+def test_two_names_at_one_address_are_refused(policy, second):
     """One well holds one tube. Two rows at one address means the sheet is wrong about the
     plate, and every volume drawn from that well would be right for one of them."""
     with pytest.raises(JobError, match="holds both"):
         _job(policy, tubes=(Tube("a", "PLATE1", "A1", 600, 20.0),
-                            Tube("b", "PLATE1", "A1", 400, 20.0)))
+                            Tube("b", "PLATE1", second, 400, 20.0)))
 
 
-def test_two_reactions_in_one_destination_are_refused(policy):
+@pytest.mark.parametrize("second", ["B1", "b01", " B001 "])
+def test_two_reactions_in_one_destination_are_refused(policy, second):
     """Pooling two constructs is a different experiment, and the sequencing result could not
     say which design a colony came from."""
     with pytest.raises(JobError, match="one reaction per well"):
         _job(policy, reactions=(Reaction("one", "B1", "pVEC1", ("a",)),
-                                Reaction("two", "B1", "pVEC1", ("b",))))
+                                Reaction("two", second, "pVEC1", ("b",))))
+
+
+def test_well_aliases_keep_labels_and_concentration_keys_consistent(policy):
+    job = _job(policy, tubes=(Tube("a", "001", "a01", 600, 20.0),),
+               reactions=(Reaction("B01", " b01 ", "pVEC1", ("a",)),))
+    assert job.destinations() == {"B01": "B1"}
+    assert job.placements()[0].well == "A1"
+    assert job.concentrations() == {SourceWell("001", "A1"): 20.0}
+
+
+@pytest.mark.parametrize("coordinate", ["", "A0", "P25", "Q1", "A-1"])
+def test_invalid_coordinates_are_refused(coordinate):
+    with pytest.raises(ValueError, match="well coordinate"):
+        Reaction("one", coordinate, "pVEC1", ("a",))
+
+
+def test_aliases_cannot_merge_two_standalone_reactions(tmp_path):
+    from echoworks_io.read import ReadError, read_recipe
+
+    path = tmp_path / "recipe.csv"
+    path.write_text("reaction,backbone,f1\nB01,pVEC1,a\nb1,pVEC1,b\n")
+    with pytest.raises(ReadError, match="duplicate destination B1"):
+        read_recipe(path)
+
+
+def test_occupied_alias_skips_the_second_mix_on_the_correct_plate(policy):
+    from dataclasses import replace
+
+    from echoworks import echo
+
+    plan = echo.mix_plan(
+        {"one": "A", "two": "A"}, None, {}, replace(policy, overflow_reaction_ul=2.5),
+        {"A": "BsaI"}, taken=[SourceWell("S1", "p02"), SourceWell("S2", "P01")],
+        plate_of={"one": "S1", "two": "S1"},
+        reaction_ul_by_label={"one": 2, "two": 2.5}, mix_nl_by_label={"one": 1000, "two": 1000})
+    assert {w.at for w in plan.wells} == {SourceWell("S1", "P1"), SourceWell("S1", "P3")}
+    with pytest.raises(ValueError, match="destination exactly once"):
+        echo.volume_records(plan, {"one": "B1", "two": "b01"}, "dest")
 
 
 def test_a_reaction_straddling_two_plates_is_refused(policy):

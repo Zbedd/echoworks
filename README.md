@@ -100,6 +100,26 @@ preparation stays in the tube and does not change the picklist or the well capac
 The shipped `echo.example.yaml` chooses the allowance for new jobs. Old locks with
 no preparation allowance retain zero when replayed.
 
+### Mixed reaction volumes
+
+Set `dosing.overflow_reaction_ul` to an optional larger volume. For example,
+with `reaction_ul: 2.0` and `overflow_reaction_ul: 2.5`, the planner first
+checks each reaction at 2 µL. Only a reaction that exceeds the available
+space or the glycerol limit is checked again at 2.5 µL. Missing stock data,
+invalid settings and failures at both volumes stop the job. Both volumes
+must be exact droplet multiples.
+
+The base volume determines the DNA amounts. Buffer and enzyme amounts
+follow the selected volume. The planner groups reactions by backbone
+and volume before padding. One destination plate can therefore use two
+different mixes for the same backbone. The `reaction_volumes` list in
+`run.lock.yaml` gives the plate, well and volume in µL for every reaction.
+It includes base-volume wells even when no reaction needed the larger size.
+The lock also records `transfer_sha256` for the verified rows. The digest covers
+both plate and well addresses, volumes and duplicate rows. Reordering the CSV
+or splitting it into source passes preserves the digest.
+Omit the setting for the original fixed-volume behavior.
+
 ## Special cases
 
 All of these are flags on `build`. There is no third command.
@@ -174,7 +194,7 @@ volume  = insert_fmol / (fmol/uL)
 which is enough to move a volume across a droplet boundary. The 36.04 is the mass of the two
 free ends a linear duplex has and a circular one does not.
 
-`insert_fmol` is `insert_fmol_per_ul_rxn * reaction_ul`, so it scales with the reaction. At
+`insert_fmol` is `insert_fmol_per_ul_rxn * reaction_ul`, calculated at the base volume. At
 the shipped 6 fmol/uL and a 2 uL reaction, every fragment gets 12 fmol. The backbone gets
 `insert_fmol / vector_ratio`, so 6 fmol at the shipped 2:1.
 
@@ -184,15 +204,11 @@ is the worse outcome because nothing downstream records that it happened. So vol
 snapped here, and a fragment that would dose below half a droplet is refused rather than
 transferred as nothing.
 
-**Water pads every reaction to the same insert volume.** Reactions differ in fragment count
-and fragment length, so their inserts differ. The master mix is drawn as whatever is left to
-reach `reaction_ul`, so without padding the biggest insert takes the smallest mix, and buffer
-and enzyme swing across the plate while every reaction still hits its nominal total. Padding
-up to the plate's largest insert makes insert plus water constant, so the mix draw is
-constant, so the dose is constant.
+**Water padding keeps the draw from each mix constant.** Fixed-volume runs pad to
+the largest insert on the plate. With overflow enabled, each backbone and volume
+group pads to its own largest insert. The master mix fills the remaining volume.
 
-**One master mix per backbone.** The mix carries the backbone, so each one needs its own.
-Padding is what lets a single mix serve all of that backbone's reactions. Each mix well holds
+**One master mix per backbone and volume.** Each mix well holds
 the dead volume the instrument cannot reach, plus headroom, plus what the run draws. If that
 does not fit one well the mix is split across several, each with the same recipe.
 
@@ -241,8 +257,7 @@ is written, so a folder that exists is a folder that passed.
 - No backbone is dosed with an enzyme whose stock activity is not recorded.
 - Every mix well fits in a well, splitting across several if it does not.
 - The reagent row steps over any well the plate already holds, including other people's.
-- Every reaction draws the same mix volume, so buffer and enzyme are constant across the
-  plate.
+- Every reaction served by a given mix draws the same volume.
 
 **On the rows it emitted.** These run on the finished picklist rather than on the arithmetic
 that produced it, so they are a second opinion rather than a restatement.

@@ -59,6 +59,9 @@ dosing:
   # 1 uL the fragment volumes are 50-275 nL and a 25 nL droplet rounds them to within about
   # 15% of target; at 2 uL they are twice that and the droplet is half as coarse.
   reaction_ul: 2.0
+  # Optional. Try this larger volume only where the base volume cannot fit.
+  # DNA amounts stay fixed. Buffer and enzymes scale to the selected volume.
+  # overflow_reaction_ul: 2.5
 
   # Average molecular weight of a base pair. 617.96 rather than the round 650: they differ by
   # 5%, which is enough to move a volume across a droplet boundary.
@@ -103,7 +106,7 @@ dosing:
 #
 # The backbone lives here. It is not transferred from a hand-loaded well of its own.
 #
-# One mix per backbone, which is possible only because every reaction is padded with water to
+# One mix per backbone and selected volume. Each group is padded with water to
 # the same insert volume first. Without padding a single mix cannot serve reactions that draw
 # different volumes from it. Each extra mix well strands another `min_working_ul` of enzyme
 # that can never be reached, so fewer is better.

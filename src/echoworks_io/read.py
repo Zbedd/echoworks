@@ -19,7 +19,7 @@ import csv
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from echoworks.echo import EchoPolicy, SourceWell
+from echoworks.echo import EchoPolicy, SourceWell, well_name
 from echoworks.job import Backbone, Job, Reaction, Tube
 
 
@@ -209,7 +209,7 @@ def read_sheet(paths: Sequence[Path]) -> List[Tube]:
             (measured if concentration is not None else unmeasured).append(name)
             tubes.append(Tube(name=name,
                               plate=str(row.get(found["plate"], "") or "").strip(),
-                              well=str(row.get(found["well"], "") or "").strip().upper(),
+                              well=row.get(found["well"], ""),
                               bp=bp, ng_per_ul=concentration,
                               sequence=sequence or None))
 
@@ -262,10 +262,18 @@ def read_recipe(path: Path) -> List[Reaction]:
     pieces: Dict[str, List[str]] = {}
     backbones: Dict[str, str] = {}
     labels: Dict[str, str] = {}
+    spellings: Dict[str, str] = {}
     for index, row in enumerate(rows, start=2):
         label = str(row.get(found["reaction"], "") or "").strip()
         if not label:
             continue
+        # Only a long-form continuation may add a fragment to an existing row.
+        # Folding two aliases into one group would silently merge separate requests.
+        well = well_name(label)
+        if well in spellings and (not long_form or spellings[well] != label):
+            raise ReadError(f"{Path(path).name} row {index}: duplicate destination {well} "
+                            f"({spellings[well]!r} and {label!r})")
+        spellings[well] = label
         if label not in pieces:
             order.append(label)
             pieces[label] = []
@@ -388,6 +396,8 @@ def read(sheets: Sequence[Path], recipe: Path, config: Path, *,
                  else Tube(t.name, t.plate, t.well, t.bp,
                            concentration(yields[t.name], policy.resuspension_ul), t.sequence)
                  for t in tubes]
+        refuse_half_measured([t.name for t in tubes if t.ng_per_ul is not None],
+                             [t.name for t in tubes if t.ng_per_ul is None])
 
     backbones = [Backbone(code=code,
                           enzyme=_soft(policy.vector_enzyme, code) or "",

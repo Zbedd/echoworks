@@ -84,10 +84,14 @@ def build(job: Job, out_dir: Path, stamp: str, *,
                 "the plate's DNA does not assemble as the recipe says it should:\n  "
                 + "\n  ".join(problems[:20]))
 
-    mix_nl = job.policy.mm_nl(
-        plates.pad_target_for(job.placements(), job.policy,
-                              source_names=job.source_names(),
-                              concentrations=job.concentrations()))
+    # A plate-wide pad target is only valid for a single-volume plan. The
+    # resolved plan owns each draw when overflow handling is enabled.
+    mix_nl = None
+    if not plan.reaction_ul_by_label:
+        mix_nl = job.policy.mm_nl(
+            plates.pad_target_for(job.placements(), job.policy,
+                                  source_names=job.source_names(),
+                                  concentrations=job.concentrations()))
     recipes = echo_mod.recipe_rows(job.policy, plan, mix_nl,
                                    {c: b.bp for c, b in job.backbones.items()})
 
@@ -97,6 +101,7 @@ def build(job: Job, out_dir: Path, stamp: str, *,
 
     import yaml
 
+    volumes = echo_mod.volume_records(plan, job.destinations(), job.destination_plate)
     lock = {
         "stamp": stamp,
         "echoworks": _version(),
@@ -112,9 +117,13 @@ def build(job: Job, out_dir: Path, stamp: str, *,
         "concentrations_ng_ul": {str(w): round(c, 3)
                                  for w, c in sorted(job.concentrations().items())},
         "reagent_wells": [{"well": str(w.at), "holds": "water" if w.is_water else w.vector,
-                           "load_ul": round(w.load_ul, 2)} for w in plan.wells],
+                           "load_ul": w.load_ul if volumes else round(w.load_ul, 2)}
+                          for w in plan.wells],
         "notes": dict(job.notes),
     }
+    if volumes:
+        lock["reaction_volumes"] = volumes
+        lock["transfer_sha256"] = plates.transfer_digest(rows)
     (out_dir / "run.lock.yaml").write_text(yaml.safe_dump(lock, sort_keys=True))
     written.append(out_dir / "run.lock.yaml")
 
@@ -175,16 +184,28 @@ def _wells_report(job: Job, plan, prologue: Sequence[str]) -> str:
     lines += list(prologue)
     if prologue:
         lines.append("")
+    per_well = bool(plan.reaction_ul_by_label)
     for well in plan.wells:
         what = "water" if well.is_water else f"master mix for **{well.vector}**"
-        lines.append(f"- {what} → source well {well.at}, load {well.load_ul:.1f} µL "
+        if well.reaction_ul is not None:
+            what += f" ({well.reaction_ul:g} µL reactions)"
+        load = f"{well.load_ul:.2f}" if per_well else f"{well.load_ul:.1f}"
+        lines.append(f"- {what} → source well {well.at}, load {load} µL "
                      f"({well.reactions} reaction(s))")
-    lines += ["", "## Reactions", "", "| reaction | destination | source wells |",
-              "|---|---|---|"]
+    columns = ["reaction", "destination", "source wells"]
+    if per_well:
+        columns += ["mix source", "mix nL", "reaction µL"]
+    lines += ["", "## Reactions", "", "| " + " | ".join(columns) + " |",
+              "|---" * len(columns) + "|"]
     by_name = job.tube_by_name
     for reaction in job.reactions:
         wells = ", ".join(str(by_name[f].at) for f in reaction.fragments if f in by_name)
-        lines.append(f"| {reaction.label} | {reaction.destination} | {wells} |")
+        label = reaction.label
+        cells = [label, reaction.destination, wells]
+        if per_well:
+            cells += [str(plan.mix_well_for[label]), f"{plan.mix_nl_by_label[label]:g}",
+                      f"{plan.reaction_ul_by_label[label]:g}"]
+        lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines).rstrip() + "\n"
 
 

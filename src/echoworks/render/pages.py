@@ -411,9 +411,15 @@ def _draw_input_plate(axes, plt, theme, grid: _InputGrid, colours: Mapping[Any, 
     # Sized from every string this grid will actually draw -- construct labels, the reagent
     # wells' backbone codes and the `used` marker -- because the longest of them is what
     # decides whether any of them overflows. See `_label_pt`.
+    # Distinguish two formulations of the same backbone in greyscale too.
+    reagents = {}
+    for well, entry in grid.reagents.items():
+        reagents[well] = "water" if entry.is_water else entry.vector
+        if entry.reaction_ul is not None:
+            reagents[well] += f"\n{entry.reaction_ul:g} µL rxn"
     label_pt = _label_pt(
         [grid.labels[p.construct] + "\nf1" for p in grid.by_well.values()]
-        + [("water" if w.is_water else w.vector) for w in grid.reagents.values()]
+        + list(reagents.values())
         + ([IN_USE_TEXT] if grid.in_use else []), cell_in)
     for r, letter in enumerate(grid.drawn):
         if not letter:
@@ -423,7 +429,7 @@ def _draw_input_plate(axes, plt, theme, grid: _InputGrid, colours: Mapping[Any, 
             entry, placement = grid.reagents.get(well), grid.by_well.get(well)
             if entry is not None:
                 face = colours[entry.at]
-                text = "water" if entry.is_water else entry.vector
+                text = reagents[well]
             elif placement is not None:
                 face, text = EBLOCK_COLOUR, grid.labels[placement.construct] + \
                     f"\nf{placement.fragment_index + 1}"
@@ -474,7 +480,13 @@ def _draw_output_plate(axes, plt, theme, grid: _OutputGrid, plan,
     that was supposed to hold a design they are looking for. It is crossed in the theme's
     failure ink, so the state survives greyscale as a shape and not only as a hue.
     """
-    label_pt = _label_pt([grid.labels[label] for label in grid.by_well.values()], cell_in)
+    # The palette wraps on larger plates. Put the final volume inside every
+    # served well so a colour alone never has to identify the volume.
+    labels = {label: grid.labels[label] for label in grid.by_well.values()}
+    if plan.reaction_ul_by_label:
+        labels = {label: f"{text}\n{plan.reaction_ul_by_label[label]:g} µL"
+                  for label, text in labels.items()}
+    label_pt = _label_pt(list(labels.values()), cell_in)
     for r, letter in enumerate(grid.drawn):
         if not letter:
             continue
@@ -496,9 +508,16 @@ def _draw_output_plate(axes, plt, theme, grid: _OutputGrid, plan,
             face = colours.get(at, EBLOCK_COLOUR)
             axes.add_patch(plt.Circle((c + 0.5, r + 0.5), 0.45, facecolor=face,
                                       edgecolor="none", alpha=0.95))
-            axes.text(c + 0.5, r + 0.5, grid.labels[label], ha="center", va="center",
+            axes.text(c + 0.5, r + 0.5, labels[label], ha="center", va="center",
                       fontsize=label_pt, color="white", linespacing=1.05)
 
+
+
+def _mix_volumes(entry) -> str:
+    """A load is for the whole source well. The draw is for one destination."""
+    if entry.reaction_ul is None:
+        return ""
+    return f", {entry.draw_ul / entry.reactions:g} µL draw for {entry.reaction_ul:g} µL"
 
 
 def _input_legend(plt, theme, grid: _InputGrid, plan, policy,
@@ -529,7 +548,7 @@ def _input_legend(plt, theme, grid: _InputGrid, plan, policy,
             continue
         label = (f"water {entry.well} — load {entry.load_ul:.2f} µL" if entry.is_water
                  else f"{entry.vector} mix {entry.well} — load {entry.load_ul:.2f} µL "
-                      f"({entry.reactions} rxn)")
+                      f"({entry.reactions} rxn){_mix_volumes(entry)}")
         handles.append(plt.Line2D([], [], marker="o", linestyle="", markersize=8,
                                   markerfacecolor=colours[entry.at],
                                   markeredgecolor="none", label=label))
@@ -554,7 +573,7 @@ def _output_legend(plt, theme, grid: _OutputGrid, plan,
             [], [], marker="o", linestyle="", markersize=8,
             markerfacecolor=colours[entry.at], markeredgecolor="none",
             label=f"{entry.vector} — {seen[str(entry.at)]} reaction(s), mix from "
-                  f"{entry.at}"))
+                  f"{entry.at}{_mix_volumes(entry)}"))
     if grid.dropped:
         handles.append(plt.Line2D([], [], marker="x", linestyle="", markersize=7,
                                   markeredgecolor=theme["worsened"],
@@ -697,10 +716,13 @@ def write_output_plate_map(path, title: str, destinations: Mapping[str, str], pl
     plt, theme = theme_mod.pyplot(mode or theme_mod.DEFAULT_MODE)
     grid = _output_grid(destinations, dict(dropped), layout.destination_format)
     colours = _mix_colours(plan)
+    volumes = {plan.reaction_ul_by_label[label] for label in grid.by_well.values()} \
+        if plan.reaction_ul_by_label else {policy.reaction_ul}
+    sizes = " or ".join(f"{size:g} µL" for size in sorted(volumes))
     return _write_map(
         path, plt, theme,
         f"{title} — ECHO destination plate {layout.destination_plate}",
-        f"{len(grid.by_well)} assembly reaction(s) of {policy.reaction_ul:g} µL, one per "
+        f"{len(grid.by_well)} assembly reaction(s) of {sizes}, one per "
         f"construct — never pool two, since overhangs are properties of the junction and not "
         f"of the design. Each well is painted the colour of the master-mix well it draws "
         f"from, which is the same colour that mix wears on the source map. An open circle is "

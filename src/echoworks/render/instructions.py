@@ -109,6 +109,42 @@ def _incubation_section(sizes: Mapping[int, int]) -> List[str]:
 
 
 
+def _resolved_chemistry_section(policy, plan, enzymes: Sequence[str]) -> List[str]:
+    """Keep actual draw and reaction volumes together, keyed by source well.
+
+    Two mixes can share both backbone and enzyme yet serve different volumes.
+    Listing the nominal recipe in that case would label both wells the same.
+    """
+    lines = [
+        "## Reaction chemistry", "",
+        f"**Resuspend every eBlock in {policy.resuspension_ul:g} µL.** "
+        "For previously resuspended stocks, check the recorded volume.", "",
+        f"Each reaction in the {policy.destination_plate_type} targets "
+        f"**{policy.insert_fmol:g} fmol per fragment** and "
+        f"**{policy.vector_fmol:g} fmol of backbone**. The DNA targets are fixed "
+        "across volumes. Buffer and enzyme amounts follow each well's final volume.",
+        "",
+        "Master mix per reaction (µL). Match the mix source to the destination map.",
+        "",
+        f"| source | backbone | reactions | final µL | mix draw µL | "
+        f"{policy.buffer_stock_x:g}x buffer | enzyme | T4 ligase | backbone + water | glycerol |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for well in plan.wells:
+        if well.is_water:
+            continue
+        volume = policy.at_volume(well.reaction_ul)
+        enzyme = well.enzyme
+        draw = well.draw_ul / well.reactions
+        lines.append(
+            f"| {well.at} | {well.vector} | {well.reactions} | {well.reaction_ul:g} | "
+            f"{draw:g} | {volume.buffer_ul:.3f} | {volume.assembly_product(enzyme)} "
+            f"{volume.assembly_ul(enzyme):.3f} | {volume.t4_ligase_ul:.3f} | "
+            f"{draw - volume.mm_fixed_ul(enzyme):.3f} | "
+            f"{volume.mix_glycerol_pct(draw, enzyme):.1f}% |")
+    return lines + [""] + _transfer_notes(policy, enzymes, None)
+
+
 def _chemistry_section(policy, enzymes: Sequence[str],
                        mix_nl: Optional[float] = None) -> List[str]:
     """The mix and the enzymes, from the same ``EchoPolicy`` the picklist was dosed from --
@@ -117,9 +153,8 @@ def _chemistry_section(policy, enzymes: Sequence[str],
 
     ``mix_nl`` is the per-reaction mix volume and comes from the plate rather than the
     policy: it is ``reaction_ul`` minus the padded insert, so it is only known once every
-    fragment has been dosed. It is ONE number for the whole plate because water padding
-    makes it one (``echo.pad_target_nl``); before padding it differed per construct, and
-    printing a single figure would have asserted a uniformity that did not hold.
+    fragment has been dosed. This single number describes a uniform plate.
+    Plates with per-destination volumes use ``_resolved_chemistry_section``.
 
     The three fixed components are derived from ``reaction_ul`` rather than pinned, so this
     table follows a change of reaction volume instead of silently keeping 2 uL doses.
@@ -164,6 +199,11 @@ def _chemistry_section(policy, enzymes: Sequence[str],
             lines.append(f"| backbone + water | "
                          f"{mix_nl / 1000 - policy.mm_fixed_ul(enzyme):.3f} |")
         lines.append("")
+    return lines + _transfer_notes(policy, enzymes, mix_nl)
+
+
+def _transfer_notes(policy, enzymes: Sequence[str], mix_nl: Optional[float]) -> List[str]:
+    lines = []
     # Only the reagents this plate actually uses. The block may carry stocks for enzymes no
     # backbone here names, and listing those reads as a shopping list for a different plate.
     wanted = set(enzymes) | {"t4_ligase"}
@@ -303,21 +343,15 @@ def _passes_section(steps: Sequence["PassStep"]) -> List[str]:
         lines.append(f"| {i} | `{step.plate}` | {step.transfers} | {step.reactions} | "
                      f"{'master mix + water' if step.loads_reagents else 'none — fragments only'} |")
     lines += ["",
-              "Run them in that order and run all of them. **The master mix is drawn on the "
-              "last pass**, so until it has run every well on the plate is fragments in "
-              "buffer: no enzyme, no ligase, no backbone, and nothing that can cycle into a "
-              "colony. A run stopped halfway therefore leaves dead wells rather than short "
-              "ones that assemble anyway — which is the whole reason a reaction is allowed "
-              "to be filled across a swap at all.",
+              "Run all passes in the listed order. **Each reaction receives master mix on "
+              "its own last pass.** Some wells may be complete before the final plate swap.",
               "",
-              "Seal the destination plate between passes and swap promptly. The wells hold "
-              "well under a microlitre until the mix lands, and that is the one part of "
-              "this the instrument is not doing for you.",
+              "Seal the destination plate between passes and swap promptly.",
               ""]
     return lines
 
 
-def render(policy, fragment_counts: Mapping[int, int], base: str, plan, mix_nl: float,
+def render(policy, fragment_counts: Mapping[int, int], base: str, plan, mix_nl: Optional[float],
            recipes: Sequence["echo_mod.RecipeRow"],
            undelivered: Optional[Mapping[str, Sequence[str]]] = None,
            passes: Sequence["PassStep"] = (),
@@ -392,7 +426,10 @@ def render(policy, fragment_counts: Mapping[int, int], base: str, plan, mix_nl: 
         raise ValueError(
             "no mix well on this plate carries an assembly enzyme, so there is no reaction "
             "chemistry to describe. This is a bug in `echo.mix_plan`, not a bad plate.")
-    lines += _chemistry_section(policy, enzymes, mix_nl)
+    if plan.reaction_ul_by_label:
+        lines += _resolved_chemistry_section(policy, plan, enzymes)
+    else:
+        lines += _chemistry_section(policy, enzymes, mix_nl)
     # THE MIX RECIPE COMES BEFORE THE INCUBATION, because the document now ENDS at the
     # incubation and the recipe is what a person acts on. It used to sit after it, which
     # was harmless only while three more sections followed.

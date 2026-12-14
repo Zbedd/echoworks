@@ -29,7 +29,7 @@ The constants are transcribed in the config from the lab's ECHO calculator
 against instrument limits rather than preferences, and each carries the arithmetic that
 reproduces the workbook's own cells so the transcription can be re-checked without it.
 
-**How many mixes a plate needs: one per backbone, and water is what makes that possible.**
+**Water padding makes the draw constant within a formulation.**
 ``mm_nl`` draws the mix as the remainder to ``reaction_ul``, which is only coherent across
 constructs that draw the same volume -- so every construct is first padded with water up to
 the plate's largest insert (``pad_target_nl``). On the r09 plate that is four mix wells
@@ -37,6 +37,12 @@ rather than the twelve one-per-insert-total would need, which matters in reagent
 in correctness: each reagent well strands ``min_working_ul`` plus ``mix_headroom_ul`` of
 enzyme it can never reach. ``check_mix_is_coherent`` remains as the guard that padding
 actually happened.
+
+An optional larger reaction size changes that rule only for plates that request
+it. Each reaction must first fit on its own. Padding is then local to a backbone
+and reaction size, so a large neighbour cannot move a small reaction to the
+larger size. Insert and vector amounts stay at the original targets even when
+the buffer and enzyme volumes grow.
 
 **A backbone whose mix will not fit one well is split across several** (``mix_plan``), each
 carrying the same recipe and the same headroom. Measured on a real plate, one backbone's 33
@@ -48,7 +54,9 @@ what is DRAWN and never about what is LOADED.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from collections import Counter
+import re
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
@@ -64,6 +72,10 @@ from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tup
 # The row and the well ceiling USED TO BE MODULE CONSTANTS here. They are policy fields, so
 # they reach a lock: an order built when the row was P is otherwise indistinguishable from
 # one built when it was O, and only one of those matches the plate in the freezer.
+
+
+class _InsufficientSpace(ValueError):
+    """Only these failures can be retried at a larger reaction volume."""
 
 
 @dataclass(frozen=True)
@@ -197,6 +209,63 @@ class EchoPolicy:
     #: Additional mix made in the preparation tube, never loaded into the source wells.
     #: Old locks omit this field and must retain their historical preparation amounts.
     preparation_excess_pct: float = 0.0
+    #: The optional fallback volume must be explicitly requested. Absent on legacy plates.
+    overflow_reaction_ul: Optional[float] = None
+
+    _numeric_fields = (
+        "droplet_nl", "min_working_ul", "max_working_ul", "mix_headroom_ul",
+        "max_reagent_wells", "reaction_ul", "overflow_reaction_ul", "da_per_bp",
+        "end_correction_da", "insert_fmol_per_ul_rxn", "vector_ratio", "eblock_stock_ng_ul",
+        "intended_runs", "resuspension_ul", "buffer_stock_x", "assembly_u_per_ul_rxn",
+        "t4_ligase_u_per_ul_rxn", "enzyme_glycerol_pct", "glycerol_table_max_pct",
+        "preparation_excess_pct",
+    )
+
+    @staticmethod
+    def _check_number(key: str, value: Any, *, positive: bool = False) -> None:
+        # A NaN limit defeats both sides of a comparison. Check booleans before
+        # numeric conversion, since float(True) is indistinguishable from 1.0.
+        try:
+            valid = not isinstance(value, bool) and math.isfinite(float(value))
+        except (ValueError, TypeError, OverflowError):
+            valid = False
+        if not valid:
+            raise ValueError(f"echo policy {key} must be a finite number")
+        if positive and float(value) <= 0:
+            raise ValueError(f"echo policy {key} must be positive")
+
+    def __post_init__(self):
+        if self.overflow_reaction_ul is None:
+            return
+        for key in self._numeric_fields:
+            self._check_number(key, getattr(self, key), positive=key in {
+                "da_per_bp", "vector_ratio", "eblock_stock_ng_ul", "insert_fmol_per_ul_rxn",
+                "buffer_stock_x", "assembly_u_per_ul_rxn", "t4_ligase_u_per_ul_rxn"})
+        for key in ("enzyme_glycerol_pct", "glycerol_table_max_pct"):
+            if not 0 <= getattr(self, key) <= 100:
+                raise ValueError(f"echo policy {key} must be a percentage between 0 and 100")
+        if not 0 < self.reaction_ul < self.overflow_reaction_ul:
+            raise ValueError("dosing.overflow_reaction_ul must be finite and larger than "
+                             "the positive dosing.reaction_ul")
+        if self.droplet_nl <= 0:
+            raise ValueError("echo policy `droplet_nl` must be positive and finite")
+        for key in ("reaction_ul", "overflow_reaction_ul"):
+            drops = getattr(self, key) * 1000 / self.droplet_nl
+            if round(drops) < 1 or not math.isclose(drops, round(drops), abs_tol=1e-9, rel_tol=0):
+                raise ValueError(f"dosing.{key} must comprise a whole number of droplets")
+
+    def at_volume(self, volume_ul: Optional[float]) -> "EchoPolicy":
+        """Resolve a mix well's policy while keeping both DNA amounts fixed.
+
+        Raising reaction_ul alone raises the insert dose in proportion and
+        consumes the very space the fallback is intended to provide.
+        """
+        if volume_ul is None or volume_ul == self.reaction_ul:
+            return self
+        if volume_ul != self.overflow_reaction_ul:
+            raise ValueError(f"unconfigured reaction volume {volume_ul} uL")
+        return replace(self, reaction_ul=volume_ul, overflow_reaction_ul=None,
+                       insert_fmol_per_ul_rxn=self.insert_fmol / volume_ul)
 
     def _stock_u_per_ul(self, reagent: str) -> float:
         """A reagent's stock activity, from ``reagents:``, or raise.
@@ -221,6 +290,8 @@ class EchoPolicy:
                 f"and no stock is recorded -- which is the refusal working. Dosing it off "
                 f"another enzyme's stock is a mix that cannot cut the DNA it is mixed with, "
                 f"and the plate comes back as no colonies.")
+        if self.overflow_reaction_ul is not None:
+            self._check_number(f"reagents.{reagent}.u_per_ul", value, positive=True)
         return float(value)
 
     def assembly_enzymes(self) -> List[str]:
@@ -264,6 +335,8 @@ class EchoPolicy:
                     f"`backbones.{code}.{field}`. It decides the vector/water split in "
                     f"every mix well, and no transfer volume would show it was wrong."
                     + ("" if key == code else f" (matched via `default`, not {code!r}.)"))
+            if self.overflow_reaction_ul is not None and field in ("bp", "ng_per_ul"):
+                self._check_number(f"backbones.{key}.{field}", value, positive=True)
             return value
         raise ValueError(
             f"`backbones` names {sorted(k for k in table)} and not {code!r}, and has no "
@@ -364,7 +437,7 @@ class EchoPolicy:
         """
         g = self.mix_glycerol_pct(mix_ul, enzyme)
         if g > self.glycerol_table_max_pct:
-            raise ValueError(
+            raise _InsufficientSpace(
                 f"a {mix_ul:.3f} uL mix is {g:.1f}% glycerol, past the "
                 f"{self.glycerol_table_max_pct:g}% edge of the lab's correction table -- "
                 f"and the fit turns over at 30.6%, so extrapolating would hand back a "
@@ -410,6 +483,18 @@ class EchoPolicy:
         instrument, source = block("instrument"), block("source_plate")
         destination, dosing = block("destination_plate"), block("dosing")
         mix = block("master_mix")
+        overflow = dosing.get("overflow_reaction_ul")
+        if overflow is not None and (isinstance(overflow, bool)
+                                     or not isinstance(overflow, (float, int))):
+            raise ValueError("dosing.overflow_reaction_ul must be numeric")
+        # Capture booleans before conversion, and nonfinite counts before int()
+        # can raise an unlabelled OverflowError. __post_init__ also checks
+        # policies constructed without this reader.
+        if overflow is not None:
+            for section in (instrument, source, dosing, mix):
+                for key, value in section.items():
+                    if key in cls._numeric_fields:
+                        cls._check_number(key, value)
         policy = cls(
             droplet_nl=float(instrument["droplet_nl"]),
             fluid_calibration=str(instrument["fluid_calibration"]),
@@ -421,6 +506,7 @@ class EchoPolicy:
             max_reagent_wells=int(source["max_reagent_wells"]),
             destination_plate_type=str(destination["type"]),
             reaction_ul=float(dosing["reaction_ul"]),
+            overflow_reaction_ul=None if overflow is None else float(overflow),
             da_per_bp=float(dosing["da_per_bp"]),
             end_correction_da=float(dosing["end_correction_da"]),
             insert_fmol_per_ul_rxn=float(dosing["insert_fmol_per_ul_rxn"]),
@@ -525,6 +611,8 @@ class EchoPolicy:
                              "max_reagent_wells": self.max_reagent_wells},
             "destination_plate": {"type": self.destination_plate_type},
             "dosing": {"reaction_ul": self.reaction_ul,
+                       **({"overflow_reaction_ul": self.overflow_reaction_ul}
+                          if self.overflow_reaction_ul is not None else {}),
                        "da_per_bp": self.da_per_bp,
                        "end_correction_da": self.end_correction_da,
                        "insert_fmol_per_ul_rxn": self.insert_fmol_per_ul_rxn,
@@ -569,10 +657,8 @@ class EchoPolicy:
     def insert_fmol(self) -> float:
         """Fmol of each fragment, derived from the reaction volume rather than pinned.
 
-        The worksheet says ``=6*$B$12`` -- six fmol per uL of reaction, so a 2 uL reaction
-        gets 12. Storing the 12 would be storing an answer: change the reaction volume and
-        the concentration silently changes with it, which is the one thing a molar dose
-        exists to hold constant.
+        The base volume determines the target. For a larger reaction
+        ``at_volume`` adjusts the per-volume rate to preserve that target.
         """
         return self.insert_fmol_per_ul_rxn * self.reaction_ul
 
@@ -633,7 +719,7 @@ class EchoPolicy:
         """
         remainder = self.reaction_ul * 1000.0 - insert_nl
         if remainder <= 0:
-            raise ValueError(
+            raise _InsufficientSpace(
                 f"a construct needs {insert_nl:.0f} nL of insert, which is already the "
                 f"whole {self.reaction_ul} uL reaction, leaving nothing for buffer, "
                 f"enzymes or backbone. Raise the reaction volume or concentrate the "
@@ -642,7 +728,8 @@ class EchoPolicy:
 
 
 def check_mix_is_coherent(vector_by_label: Mapping[str, str],
-                          insert_nl: Mapping[str, float]) -> None:
+                          insert_nl: Mapping[str, float], *,
+                          reaction_ul_by_label: Optional[Mapping[str, float]] = None) -> None:
     """Refuse a mix well serving constructs that do not draw the same volume from it.
 
     **The remainder rule is only coherent across constructs that share an insert total.**
@@ -653,19 +740,16 @@ def check_mix_is_coherent(vector_by_label: Mapping[str, str],
     constructs give mix draws of 875-1775 nL -- 1.09x to 2.22x the enzyme and buffer at the
     800 nL design point, with nothing downstream reporting it.
 
-    **Resolved 2026-08-16 by water padding rather than by binning** (``docs/TODO.md`` 11b):
-    ``plates.picklist`` tops every construct up to the plate's largest insert before this
-    runs, so the volumes it compares are equal by construction. This is kept as the guard
-    that the padding happened -- the failure it describes is silent, so the check outlives
-    the scheme it was written to block.
+    Compare padded volumes within each formulation. One backbone can have
+    two distinct draws when its reactions need different final volumes.
     """
-    by_vector: Dict[str, Dict[float, List[str]]] = {}
+    by_vector: Dict[Tuple[str, Optional[float]], Dict[float, List[str]]] = {}
     for label, code in vector_by_label.items():
         volume = round(float(insert_nl.get(label, 0.0)), 6)
-        by_vector.setdefault(str(code), {}).setdefault(volume, []).append(label)
+        key = (str(code), reaction_ul_by_label[label] if reaction_ul_by_label else None)
+        by_vector.setdefault(key, {}).setdefault(volume, []).append(label)
 
-    for code in sorted(by_vector):
-        bands = by_vector[code]
+    for (code, _), bands in sorted(by_vector.items()):
         if len(bands) < 2:
             continue
         draws = sorted((mm_draw, len(labels)) for mm_draw, labels in bands.items())
@@ -681,7 +765,7 @@ def check_mix_is_coherent(vector_by_label: Mapping[str, str],
 
 
 def pad_target_nl(insert_nl: Mapping[str, float]) -> float:
-    """The insert volume every construct is padded up to: the largest on the plate.
+    """Pad to the largest insert in the supplied group, plate-wide for fixed-volume runs.
 
     **This is what makes one mix serve a whole backbone.** Constructs differ in fragment
     count and fragment length, so their inserts differ -- 100 to 550 nL across the r09 plate
@@ -722,7 +806,7 @@ def pad_nl(insert_nl: float, target_nl: float) -> float:
 
 def master_mix_recipe(policy: EchoPolicy, mix_nl: float, vector_bp: int,
                       vector_ng_per_ul: float, reactions: int,
-                      enzyme: str) -> Dict[str, float]:
+                      enzyme: str, *, reaction_ul: Optional[float] = None) -> Dict[str, float]:
     """What to pipette for one backbone's mix, and how much of it to load.
 
     ``mix_nl`` is passed rather than read off the policy because **the mix volume is a
@@ -739,18 +823,21 @@ def master_mix_recipe(policy: EchoPolicy, mix_nl: float, vector_bp: int,
     minimum working volume, since fluid below that is unreachable and every transfer would
     be surveyed as empty. That is the number the second-run budget is computed from.
     """
+    policy = policy.at_volume(reaction_ul)
     mix_ul = mix_nl / 1000.0
     fixed = policy.mm_fixed_ul(enzyme)
     per_rxn_vector = policy.vector_ul(vector_bp, vector_ng_per_ul)
     water = mix_ul - fixed - per_rxn_vector
+    # A zero-water mix can give a negative floating-point residue. A reaction
+    # whose volume is selected automatically must not grow on that account.
+    if reaction_ul is not None and abs(water) < 1e-12:
+        water = 0.0
     if water < 0:
-        raise ValueError(
+        raise _InsufficientSpace(
             f"a backbone at {vector_ng_per_ul} ng/uL needs {per_rxn_vector:.3f} uL to "
             f"deliver {policy.vector_fmol} fmol, which does not fit in the "
             f"{mix_ul - fixed:.3f} uL left in a {mix_ul:.3f} uL mix.\n"
-            f"The mix is `reaction_ul` minus the plate's LARGEST insert, so it is small "
-            f"when some tube on the plate is dilute -- concentrate the eBlock stocks or the "
-            f"miniprep, or raise `reaction_ul`.")
+            f"The available mix volume is the reaction volume minus the padded insert.")
     used = mix_ul * reactions
     load = used + policy.min_working_ul
     if load > policy.max_working_ul:
@@ -761,6 +848,65 @@ def master_mix_recipe(policy: EchoPolicy, mix_nl: float, vector_bp: int,
     return {"vector_ul": per_rxn_vector, "water_ul": water, "buffer_ul": policy.buffer_ul,
             "assembly_ul": policy.assembly_ul(enzyme), "enzyme": enzyme,
             "t4_ligase_ul": policy.t4_ligase_ul, "used_ul": used, "load_ul": load}
+
+
+def resolve_reactions(insert_nl: Mapping[str, float], vector_by_label: Mapping[str, str],
+                      policy: EchoPolicy, enzyme_by_vector: Mapping[str, str]
+                      ) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
+    """Choose the smallest usable volume before any water padding.
+
+    The largest member of each resulting group is itself a checked reaction.
+    Padding up to that member gives the others exactly its draw and composition.
+    This also keeps source-plate changes from altering a formulation.
+    """
+    if not insert_nl or set(insert_nl) != set(vector_by_label):
+        raise ValueError("each reaction must have both insert transfers and a backbone")
+    overflow = policy.at_volume(policy.overflow_reaction_ul)
+    groups: Dict[Tuple[str, float], Dict[str, float]] = {}
+    volumes = {}
+    for label, amount in insert_nl.items():
+        code = vector_by_label[label]
+        enzyme = _enzyme_of(enzyme_by_vector, code)
+        bp = policy.vector_bp(code)
+        ng_ul = policy.vector_ng_per_ul(code)
+        if not math.isfinite(ng_ul) or ng_ul <= 0:
+            raise ValueError(f"{code}: the backbone concentration must be positive and finite")
+        for candidate in (policy, overflow):
+            try:
+                draw = candidate.mm_nl(amount)
+                master_mix_recipe(policy, draw, bp, ng_ul, 1, enzyme,
+                                  reaction_ul=candidate.reaction_ul)
+                candidate.glycerol_dead_ul(draw / 1000, enzyme)
+            except _InsufficientSpace as exc:
+                if candidate is overflow:
+                    raise ValueError(f"{label} ({code}) does not fit at either "
+                                     f"{policy.reaction_ul:g} or {overflow.reaction_ul:g} uL: "
+                                     f"{exc}") from exc
+            else:
+                volumes[label] = candidate.reaction_ul
+                groups.setdefault((code, candidate.reaction_ul), {})[label] = amount
+                break
+
+    pads, draws = {}, {}
+    for (_, volume), amounts in groups.items():
+        target = pad_target_nl(amounts)
+        draw = policy.at_volume(volume).mm_nl(target)
+        for label, amount in amounts.items():
+            pads[label] = pad_nl(amount, target)
+            draws[label] = draw
+    return volumes, draws, pads
+
+
+def well_name(value: str) -> str:
+    """Canonical spelling of a physical coordinate, independent of the plate name.
+
+    Vendor P02 and instrument P2 must compare equal before checking occupancy.
+    The largest supported plate spans A1–P24. Smaller layouts have their own bounds.
+    """
+    match = re.fullmatch(r"([A-P])0*([1-9]|1[0-9]|2[0-4])", str(value).strip().upper())
+    if not match:
+        raise ValueError(f"invalid well coordinate: {value!r}")
+    return match[1] + match[2]
 
 
 class SourceWell(NamedTuple):
@@ -808,6 +954,8 @@ class MixWell:
     #: recipe and the instructions read it off the plan rather than re-deriving it. Two
     #: derivations of one fact is what this package keeps finding.
     enzyme: str = ""
+    #: Water and legacy plans have no per-well volume override.
+    reaction_ul: Optional[float] = None
 
     @property
     def is_water(self) -> bool:
@@ -828,12 +976,32 @@ class MixPlan:
     #: ``{plate name: SourceWell}``. One water well PER PLATE: water is drawn into the same
     #: reaction as the eBlocks, and an ECHO cannot draw it from a plate it is not addressing.
     water_well_for: Mapping[str, SourceWell]
+    #: Both maps cover every reaction when overflow is enabled, even if none needed it.
+    reaction_ul_by_label: Mapping[str, float] = field(default_factory=dict)
+    mix_nl_by_label: Mapping[str, float] = field(default_factory=dict)
+    #: A picklist can be checked again after editing. Keep the original source
+    #: and amount for each fragment and water draw independent of mutable rows.
+    destination_plate: Optional[str] = None
+    nonmix_by_label: Mapping[str, Tuple[Tuple[SourceWell, float], ...]] = field(default_factory=dict)
 
     def by_well(self, at: SourceWell) -> MixWell:
         for entry in self.wells:
             if entry.at == at:
                 return entry
         raise KeyError(at)
+
+
+def volume_records(plan: MixPlan, destinations_by_label: Mapping[str, str],
+                   destination_plate: str) -> List[Dict[str, Any]]:
+    """Lock volumes by physical destination so repeated products stay distinct."""
+    volumes = plan.reaction_ul_by_label
+    if not volumes:
+        return []
+    destinations = {label: well_name(well) for label, well in destinations_by_label.items()}
+    if volumes.keys() != destinations.keys() or len(set(destinations.values())) != len(volumes):
+        raise ValueError("reaction volumes must cover each destination exactly once")
+    return [{"plate": destination_plate, "well": well, "volume_ul": volumes[label]}
+            for label, well in destinations.items()]
 
 
 @dataclass(frozen=True)
@@ -876,6 +1044,8 @@ class RecipeRow:
     #: What to write on a bench document for ``enzyme`` -- ``BsaI`` -> ``NEB BsaI-HFv2``.
     assembly_product: str = ""
     buffer_stock_x: float = 0.0
+    #: Distinguish two recipes carrying the same vector on a mixed-volume plate.
+    reaction_ul: Optional[float] = None
 
     @property
     def is_water(self) -> bool:
@@ -892,7 +1062,10 @@ class RecipeRow:
             return "water"
         if self.unpinned:
             return self.vector
-        return f"{self.vector} ({self.vector_bp} bp at {self.vector_ng_ul:g} ng/µL)"
+        label = f"{self.vector} ({self.vector_bp} bp at {self.vector_ng_ul:g} ng/µL)"
+        if self.reaction_ul is not None:
+            label += f" for {self.reaction_ul:g} µL reactions"
+        return label
 
     def components(self) -> List[Tuple[str, str, str]]:
         """``(column, what it is, µL)`` for each thing pipetted, in one fixed order.
@@ -921,7 +1094,7 @@ class RecipeRow:
                 for key, what, volume in names]
 
 
-def recipe_rows(policy: EchoPolicy, plan: MixPlan, mix_nl: float,
+def recipe_rows(policy: EchoPolicy, plan: MixPlan, mix_nl: Optional[float],
                 vector_bp: Mapping[str, Optional[int]]) -> List[RecipeRow]:
     """What to pipette into every reagent well on the plate, one row per well.
 
@@ -941,22 +1114,28 @@ def recipe_rows(policy: EchoPolicy, plan: MixPlan, mix_nl: float,
     for entry in plan.wells:
         common = dict(at=entry.at, vector=entry.vector, enzyme=entry.enzyme,
                       reactions=entry.reactions, load_ul=entry.load_ul,
-                      buffer_stock_x=policy.buffer_stock_x)
+                      buffer_stock_x=policy.buffer_stock_x, reaction_ul=entry.reaction_ul)
         if entry.is_water:
             rows.append(RecipeRow(**common))
             continue
         length = vector_bp.get(entry.vector)
+        if entry.reaction_ul is not None and length != policy.vector_bp(entry.vector):
+            raise ValueError(f"{entry.at}: {entry.vector} length differs from the volume plan")
         if not length:
             rows.append(RecipeRow(**common,
                                   assembly_product=policy.assembly_product(entry.enzyme)))
             continue
         ng_ul = policy.vector_ng_per_ul(entry.vector)
-        recipe = master_mix_recipe(policy, mix_nl, int(length), ng_ul,
-                                   entry.reactions, entry.enzyme)
+        draw_nl = (policy.snap(entry.draw_ul * 1000 / entry.reactions)
+                   if entry.reaction_ul is not None else mix_nl)
+        if draw_nl is None:
+            raise ValueError(f"{entry.at}: missing master mix draw")
+        recipe = master_mix_recipe(policy, draw_nl, int(length), ng_ul,
+                                   entry.reactions, entry.enzyme, reaction_ul=entry.reaction_ul)
         # The recipe is per `mix_nl`-worth of mix; the well is loaded to `load_ul`. Scaling
         # every component by the same factor is what makes the row make the volume its own
         # load column names.
-        scale = entry.load_ul / (mix_nl / 1000.0)
+        scale = entry.load_ul / (draw_nl / 1000.0)
         rows.append(RecipeRow(
             **common, vector_bp=int(length), vector_ng_ul=ng_ul,
             water_ul=recipe["water_ul"] * scale, buffer_ul=recipe["buffer_ul"] * scale,
@@ -991,6 +1170,10 @@ class MixPreparation:
     @property
     def vector(self) -> str:
         return self.wells[0].vector
+
+    @property
+    def reaction_ul(self) -> Optional[float]:
+        return self.wells[0].reaction_ul
 
     @property
     def enzyme(self) -> str:
@@ -1082,17 +1265,19 @@ def preparation_rows(recipes: Sequence[RecipeRow], excess_pct: float) -> List[Mi
         fractions = tuple(None if getattr(row, field) is None else
                           round(getattr(row, field) / row.load_ul, 12)
                           for field in _RECIPE_VOLUMES)
-        key = (row.vector, row.enzyme, row.vector_bp, row.vector_ng_ul,
+        key = (row.vector, row.reaction_ul, row.enzyme, row.vector_bp, row.vector_ng_ul,
                row.assembly_product, row.buffer_stock_x, fractions)
         grouped.setdefault(key, []).append(row)
     return [MixPreparation(tuple(rows), excess_pct) for rows in grouped.values()]
 
 
-def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mapping[str, float],
+def mix_plan(vector_by_label: Mapping[str, str], mix_nl: Optional[float], water_nl: Mapping[str, float],
              policy: EchoPolicy, enzyme_by_vector: Mapping[str, str],
              taken: Sequence[SourceWell] = (),
              plate_of: Optional[Mapping[str, str]] = None,
-             overwrite_reagent_wells: bool = False) -> MixPlan:
+             overwrite_reagent_wells: bool = False, *,
+             reaction_ul_by_label: Optional[Mapping[str, float]] = None,
+             mix_nl_by_label: Optional[Mapping[str, float]] = None) -> MixPlan:
     """Lay out the reagent wells, splitting a backbone's mix across as many as it needs.
 
     **A well that would be asked to hold more than ``max_working_ul`` is split, not
@@ -1133,26 +1318,13 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
     check cannot see: a plate somebody has already run, whose platemap still lists tubes
     that are spent. It is a thing a person types, and it reaches the lock.
     """
-    # Glycerol-aware, and only for the MIX wells: the mix cannot be drawn as far down as an
-    # aqueous fluid, so the volume a well must be left holding is the larger of the
-    # configured floor and what the fluid imposes. The water well below uses the floor.
-    #
-    # **PER BACKBONE, because the enzyme is.** Two backbones cut with two enzymes whose
-    # stocks differ in activity take different enzyme volumes into the same mix volume, so
-    # they are different percentages of glycerol and strand different amounts. One figure
-    # for the plate was only ever right while every plate had one enzyme.
-    def headroom_for(code: str) -> float:
-        return policy.mix_headroom_for(mix_nl / 1000.0, _enzyme_of(enzyme_by_vector, code))
-
-    def capacity_for(code: str) -> float:
-        room = policy.max_working_ul - policy.min_working_ul - headroom_for(code)
-        if room <= 0:
-            raise ValueError(
-                f"a {policy.max_working_ul} uL well cannot hold {policy.min_working_ul} uL "
-                f"of dead volume plus {headroom_for(code):.2f} uL of headroom for {code} "
-                f"and still dispense anything. Lower `mix_headroom_ul` or use a larger "
-                f"source plate.")
-        return room
+    volumes = dict(reaction_ul_by_label or {})
+    draws = dict(mix_nl_by_label or {})
+    if policy.overflow_reaction_ul is not None:
+        if mix_nl is not None or set(volumes) != set(vector_by_label) or set(draws) != set(volumes):
+            raise ValueError("overflow plans require a volume and mix draw for every reaction")
+    elif volumes or draws or mix_nl is None:
+        raise ValueError("a fixed-volume plan requires one master mix draw")
 
     plate_of = dict(plate_of or {})
     # Over the union, not just the labels with a backbone: the water well is sized from what
@@ -1167,7 +1339,8 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
     assignment: Dict[str, SourceWell] = {}
     water_for: Dict[str, SourceWell] = {}
 
-    occupied = set(taken)
+    # Occupied wells include third-party addresses that never passed through a Job.
+    occupied = {SourceWell(plate, well_name(well)) for plate, well in taken}
     skipped: Dict[str, List[str]] = {}
 
     for plate in sorted(on_plate):
@@ -1199,27 +1372,48 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
                     return at
                 skipped.setdefault(plate, []).append(at.well)
 
-        by_vector: Dict[str, List[str]] = {}
+        # All formulations share the same allocator. Separate calls per volume
+        # could assign the same physical well twice or lose part of the water load.
+        groups: Dict[Tuple[str, Optional[float]], List[str]] = {}
         for label in on_plate[plate]:
             if label in vector_by_label:
-                by_vector.setdefault(str(vector_by_label[label]), []).append(label)
+                key = (str(vector_by_label[label]), volumes.get(label))
+                groups.setdefault(key, []).append(label)
 
-        for code in sorted(by_vector):
-            labels = sorted(by_vector[code])
+        for (code, volume), members in sorted(groups.items()):
+            labels = sorted(members)
             enzyme = _enzyme_of(enzyme_by_vector, code)
-            needed = _ceil_div(len(labels) * mix_nl / 1000.0, capacity_for(code))
+            draw_nl = draws[labels[0]] if draws else mix_nl
+            if draws and any(draws[label] != draw_nl for label in labels):
+                raise ValueError(f"{code}: reactions sharing a master mix require equal draws")
+            local = policy.at_volume(volume)
+            headroom = local.mix_headroom_for(draw_nl / 1000.0, enzyme)
+            room = policy.max_working_ul - policy.min_working_ul - headroom
+            if room <= 0:
+                raise ValueError(
+                    f"a {policy.max_working_ul} uL well cannot hold {policy.min_working_ul} uL "
+                    f"of dead volume plus {headroom:.2f} uL of headroom for {code} "
+                    f"and still dispense anything. Lower `mix_headroom_ul` or use a larger "
+                    f"source plate.")
+            needed = _ceil_div(len(labels) * draw_nl / 1000.0, room)
             needed = max(1, min(needed, len(labels)))
             # Contiguous blocks rather than round-robin: a person loading a plate reads a
             # cloning-instructions table, and "these twelve constructs, that well" is a block.
             size = _ceil_div(len(labels), needed)
+            if volume is not None:
+                # Each destination takes one whole draw. An aggregate volume
+                # covering n wells can still need n+1 after discretisation.
+                size = min(size, math.floor(room * 1000.0 / draw_nl))
+                if size < 1:
+                    raise ValueError(f"{code}: a reagent well cannot supply one whole mix draw")
             for start in range(0, len(labels), size):
                 chunk = labels[start:start + size]
                 at = next_well()
-                draw = len(chunk) * mix_nl / 1000.0
+                draw = len(chunk) * draw_nl / 1000.0
                 wells.append(MixWell(
                     well=at.well, plate=at.plate, vector=code, enzyme=enzyme,
-                    reactions=len(chunk), draw_ul=draw,
-                    load_ul=policy.min_working_ul + headroom_for(code) + draw))
+                    reactions=len(chunk), draw_ul=draw, reaction_ul=volume,
+                    load_ul=policy.min_working_ul + headroom + draw))
                 for label in chunk:
                     assignment[label] = at
 
@@ -1255,7 +1449,8 @@ def mix_plan(vector_by_label: Mapping[str, str], mix_nl: float, water_nl: Mappin
                 f"against a {policy.max_working_ul} uL maximum, and splitting did not fix "
                 f"it. This is a bug in `mix_plan`, not a bad plate.")
     return MixPlan(wells=tuple(wells), mix_well_for=assignment,
-                   water_well_for=water_for)
+                   water_well_for=water_for, reaction_ul_by_label=volumes,
+                   mix_nl_by_label=draws)
 
 
 def _enzyme_of(enzyme_by_vector: Mapping[str, str], code: str) -> str:
@@ -1284,7 +1479,8 @@ def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
                     fragments_per_label: Mapping[str, int],
                     destinations_by_label: Mapping[str, str], policy: EchoPolicy, *,
                     source_plate: str, source_well: str, destination_well: str,
-                    transfer_volume: str, pass_order: Sequence[str] = ()) -> None:
+                    transfer_volume: str, pass_order: Sequence[str] = (),
+                    destination_plate: Optional[str] = None) -> None:
     """Everything checkable about a finished picklist, before anybody pipettes from it.
 
     These run on the EMITTED ROWS, not on the arithmetic that produced them. That is the
@@ -1302,18 +1498,48 @@ def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
     check 4 from "one plate per reaction" to "the mix lands on the last of them". Empty --
     a single-pass plate, which is nearly every plate -- keeps the stricter form.
     """
+    if destination_plate is None:
+        from .plates import DESTINATION_PLATE
+        destination_plate = DESTINATION_PLATE
+
     problems: List[str] = []
-    by_dest: Dict[str, List[Mapping[str, Any]]] = {}
+    by_dest: Dict[str, List[Tuple[SourceWell, float]]] = {}
+    draw: Dict[SourceWell, float] = {}
+    off_grid = 0
     for row in rows:
-        by_dest.setdefault(str(row[destination_well]), []).append(row)
+        dest = str(row[destination_well])
+        if (plan.destination_plate is not None
+                and row.get(destination_plate) != plan.destination_plate):
+            problems.append(f"{dest}: expected destination plate {plan.destination_plate!r}, "
+                            f"got {row.get(destination_plate)!r}")
+        raw = row.get(transfer_volume)
+        try:
+            amount = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{dest}: invalid transfer volume {raw!r}") from exc
+        if isinstance(raw, bool) or not math.isfinite(amount) or amount <= 0:
+            raise ValueError(f"{dest}: transfer volume must be positive and finite")
+        source = SourceWell(str(row[source_plate]), str(row[source_well]))
+        by_dest.setdefault(dest, []).append((source, amount))
+        draw[source] = draw.get(source, 0.0) + amount / 1000.0
+        if amount % policy.droplet_nl != 0:
+            off_grid += 1
 
-    def at(row) -> SourceWell:
-        return SourceWell(str(row[source_plate]), str(row[source_well]))
-
+    rank = {name: i for i, name in enumerate(pass_order)}
     mix_wells = {w.at for w in plan.wells if not w.is_water}
-    reagent_wells = {w.at for w in plan.wells}
+    reagent_wells = {w.at: w for w in plan.wells}
+    if policy.overflow_reaction_ul is not None:
+        labels = set(destinations_by_label)
+        if (set(plan.reaction_ul_by_label) != labels or set(plan.mix_nl_by_label) != labels
+                or set(plan.mix_well_for) != labels):
+            raise ValueError("the plan needs a volume and master mix for every destination")
+    if destinations_by_label or policy.overflow_reaction_ul is not None:
+        if (by_dest.keys() != set(destinations_by_label.values())
+                or len({well_name(w) for w in by_dest}) != len(destinations_by_label)):
+            problems.append("picklist destinations differ from the planned wells")
 
     for label, dest in destinations_by_label.items():
+        volume = plan.reaction_ul_by_label.get(label, policy.reaction_ul)
         group = by_dest.get(dest, [])
         if not group:
             problems.append(f"{label}: no transfers at all into {dest}")
@@ -1321,30 +1547,44 @@ def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
 
         # 1. exactly one mix transfer -- none is a reaction with no enzyme or backbone,
         #    two is a double dose, and both still produce a plausible plate.
-        mixes = [r for r in group if at(r) in mix_wells]
+        mixes = [(source, nl) for source, nl in group if source in mix_wells]
         if len(mixes) != 1:
             problems.append(f"{label}: {len(mixes)} master-mix transfers into {dest}, "
                             f"expected exactly 1")
+        elif plan.reaction_ul_by_label:
+            # Two different formulations can have identical draws. A correct
+            # total therefore says nothing about which source well was used.
+            where, draw_nl = mixes[0]
+            if where != plan.mix_well_for[label] or reagent_wells[where].reaction_ul != volume:
+                problems.append(f"{label}: {dest} draws the wrong master mix from {where}")
+            if not math.isclose(draw_nl, plan.mix_nl_by_label[label], rel_tol=0, abs_tol=1e-6):
+                problems.append(f"{label}: {dest} has the wrong master mix draw")
 
         # 2. never two DIFFERENT mixes -- two backbones into one reaction. Unreachable
         #    today, which is when an assertion is cheapest.
-        if len({at(r) for r in mixes}) > 1:
+        if len({source for source, _ in mixes}) > 1:
             problems.append(f"{label}: {dest} draws from more than one master mix")
 
         # 3. every fragment present. A short reaction does not circularise, so it comes
         #    back as no colonies -- indistinguishable from a bad ligation.
         want = fragments_per_label.get(label)
-        got = [r for r in group if at(r) not in reagent_wells]
+        got = [source for source, _ in group if source not in reagent_wells]
         if want is not None and len(got) != want:
             problems.append(f"{label}: {len(got)} eBlock transfers into {dest}, "
                             f"expected {want}")
+        if plan.nonmix_by_label:
+            # Compare multisets so reordered rows are harmless but an extra
+            # copy or a compensating change between two transfers is detected.
+            actual = Counter((source, nl) for source, nl in group if source not in mix_wells)
+            if actual != Counter(plan.nonmix_by_label.get(label, ())):
+                problems.append(f"{label}: {dest} fragment or water transfers differ from plan")
 
         # 4. WHERE THE TRANSFERS SIT ACROSS PLATES. An ECHO draws from one source plate at
         #    a time, so a fragment or a mix on a plate the run is not addressing is simply
         #    not delivered -- and every check above still passes, because a mix from the
         #    WRONG plate's reagent row is still a well in `mix_wells`. This is the check the
         #    emitted-rows layer did not gain when the source well grew a plate.
-        on_plates = {at(r).plate for r in group}
+        on_plates = {source.plate for source, _ in group}
         if not pass_order:
             if len(on_plates) > 1:
                 problems.append(f"{label}: {dest} draws from source plates "
@@ -1357,14 +1597,17 @@ def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
             # first and a half-run plate cycles what it has and gives colonies, which is
             # the failure the one-plate rule exists to prevent -- so this is not a weaker
             # check, it is the same check for a plate that is filled in two goes.
-            rank = {name: i for i, name in enumerate(pass_order)}
-            unranked = sorted(on_plates - set(rank))
+            unranked = sorted(name for name in on_plates if name not in rank)
             if unranked:
                 problems.append(f"{label}: {dest} draws from {unranked}, which the pass "
                                 f"order does not name")
             else:
-                fragment_pass = max((rank[at(r).plate] for r in got), default=None)
-                mix_pass = min((rank[at(r).plate] for r in mixes), default=None)
+                fragment_pass = max((rank[source.plate] for source in got), default=None)
+                mix_pass = min((rank[source.plate] for source, _ in mixes), default=None)
+                if plan.reaction_ul_by_label and fragment_pass is not None and any(
+                        rank[source.plate] != fragment_pass
+                        for source, _ in group if source in reagent_wells):
+                    problems.append(f"{label}: {dest} must draw reagents on its final fragment pass")
                 if (fragment_pass is not None and mix_pass is not None
                         and mix_pass < fragment_pass):
                     problems.append(
@@ -1374,26 +1617,22 @@ def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
                         f"can cycle while it is still short")
 
         # 5. the reaction lands on its nominal volume, read off the rows themselves.
-        total = sum(float(r[transfer_volume]) for r in group)
-        if abs(total - policy.reaction_ul * 1000.0) > 1e-6:
+        total = sum(nl for _, nl in group)
+        if abs(total - volume * 1000.0) > 1e-6:
             problems.append(f"{label}: {dest} totals {total:.0f} nL, expected "
-                            f"{policy.reaction_ul * 1000:.0f}")
+                            f"{volume * 1000:.0f}")
 
     # 6. droplets, over every row rather than per construct.
-    bad = [r for r in rows if float(r[transfer_volume]) % policy.droplet_nl != 0]
-    if bad:
-        problems.append(f"{len(bad)} transfer(s) are not a whole "
+    if off_grid:
+        problems.append(f"{off_grid} transfer(s) are not a whole "
                         f"{policy.droplet_nl:g} nL droplet")
 
     # 7. sufficiency: what each well is asked for over the intended runs, against what it
     #    can actually give up. This is the check whose absence let a 72.85 uL mix be
     #    emitted into a 65 uL well and reported as fine.
-    draw: Dict[SourceWell, float] = {}
-    for row in rows:
-        draw[at(row)] = draw.get(at(row), 0.0) + float(row[transfer_volume]) / 1000.0
-    for well, per_run in sorted(draw.items()):
+    for well, per_run in draw.items():
         if well in reagent_wells:
-            entry = plan.by_well(well)
+            entry = reagent_wells[well]
             if entry.load_ul > policy.max_working_ul:
                 problems.append(f"reagent well {well} must hold {entry.load_ul:.1f} uL "
                                 f"against a {policy.max_working_ul:.0f} uL maximum")
@@ -1431,9 +1670,10 @@ def verify_picklist(rows: Sequence[Mapping[str, Any]], plan: MixPlan,
             # mix volume for a mix well (`len(chunk) * mix_nl` over `len(chunk)`, so splits
             # give the same answer as an unsplit well) and a MEAN PAD for the water well,
             # which is not a fluid volume and must never reach `mix_headroom_for`.
+            local = policy.at_volume(entry.reaction_ul)
             headroom = (policy.mix_headroom_ul if entry.is_water
-                        else policy.mix_headroom_for(entry.draw_ul / entry.reactions,
-                                                     entry.enzyme))
+                        else local.mix_headroom_for(entry.draw_ul / entry.reactions,
+                                                    entry.enzyme))
             usable = entry.load_ul - policy.min_working_ul - headroom
             if per_run > usable + 1e-9:
                 problems.append(

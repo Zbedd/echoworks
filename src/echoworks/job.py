@@ -54,7 +54,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .echo import EchoPolicy, SourceWell
+from .echo import EchoPolicy, SourceWell, well_name
 from .plates import Placement
 
 
@@ -87,6 +87,9 @@ class Tube:
     #: statements of one fact that nothing compares is how they come to disagree.
     sequence: Optional[str] = None
 
+    def __post_init__(self):
+        object.__setattr__(self, "well", well_name(self.well))
+
     @property
     def at(self) -> SourceWell:
         return SourceWell(self.plate, self.well)
@@ -107,6 +110,9 @@ class Reaction:
     #: Tube names, in the order a person reads them. Dosing does not depend on the order --
     #: each fragment gets its own fmol from its own length -- but a recipe does.
     fragments: Tuple[str, ...]
+
+    def __post_init__(self):
+        object.__setattr__(self, "destination", well_name(self.destination))
 
 
 @dataclass(frozen=True)
